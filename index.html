@@ -9,25 +9,26 @@
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
     <link rel="manifest" href="./manifest.webmanifest" />
     <link rel="preconnect" href="https://api.fontshare.com" />
-    <link href="https://api.fontshare.com/v2/css?f[]=satoshi@400,500,700&f[]=general-sans@400,500,600&display=swap" rel="stylesheet" />
+    <link href="https://api.fontshare.com/v2/css?f[]=satoshi@400,500,700&f[]=general-sans@400,500,600&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600&display=swap" rel="stylesheet" />
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
     <script>
       window.__API_BASE__ = (function () {
         try { return JSON.parse(localStorage.getItem("lyra.apiBase")) || "port/8000"; } catch (e) { return "port/8000"; }
       })();
     </script>
     <!-- Local mode: runs Lyra fully in the browser when no backend is reachable (e.g. GitHub Pages). -->
-    <script src="./lyra-config.js?v=17"></script>
-    <script src="./lyra-local.js?v=17"></script>
-    <script defer src="./lyra-remote.js?v=17"></script>
+    <script src="./lyra-config.js?v=18"></script>
+    <script src="./lyra-local.js?v=18"></script>
+    <script defer src="./lyra-remote.js?v=18"></script>
     <!-- Lyra Studio: personalization, animated backgrounds and motion. -->
-    <script defer src="./lyra-studio.js?v=17"></script>
+    <script defer src="./lyra-studio.js?v=18"></script>
     <!-- Accounts: forgot password, model unlock, account settings. -->
-    <script defer src="./lyra-account.js?v=17"></script>
-    <script defer src="./lyra-live.js?v=17"></script>
-    <script defer src="./lyra-preview.js?v=17"></script>
+    <script defer src="./lyra-account.js?v=18"></script>
+    <script defer src="./lyra-live.js?v=18"></script>
+    <script defer src="./lyra-preview.js?v=18"></script>
+    <script defer src="./lyra-send.js?v=18"></script>
     <script type="module" crossorigin src="./assets/index-lyra-v7.js"></script>
     <link rel="modulepreload" crossorigin href="./assets/highlight-D1uru5Av.js">
     <link rel="modulepreload" crossorigin href="./assets/katex-86Hw0wAt.js">

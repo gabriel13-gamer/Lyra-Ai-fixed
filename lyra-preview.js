@@ -15,6 +15,7 @@
   const RUNNABLE = /^(html|htm|xhtml|xml|svg|css|scss|less|js|javascript|jsx|mjs|ts|typescript|tsx|vue|svelte)$/i;
 
   const css = `
+  [data-testid="code-block"]{content-visibility:auto;contain-intrinsic-size:auto 260px}
   .lp-btn{border-radius:8px;padding:5px 9px;font-size:11px;font-weight:600;line-height:1;display:inline-flex;align-items:center;gap:5px;
     color:hsl(var(--foreground));border:1px solid hsl(var(--border));background:hsl(var(--primary)/.12);transition:transform .15s,background .2s}
   .lp-btn:hover{background:hsl(var(--primary)/.24);transform:translateY(-1px)}
@@ -46,14 +47,36 @@
   // instead of silently doing nothing.
   const CONSOLE_JS = `<script>
 (() => {
-  const log = (kind, args) => {
+  let lastError = "";
+  const ensureBar = () => {
     let box = document.getElementById("__lp_console");
-    if (!box) {
-      box = document.createElement("div");
-      box.id = "__lp_console";
-      box.style.cssText = "position:fixed;left:0;right:0;bottom:0;max-height:38%;overflow:auto;z-index:2147483647;font:12px/1.45 ui-monospace,monospace;padding:8px 10px;background:rgba(12,12,16,.94);color:#e9e9ef;border-top:1px solid #ffffff22;display:none";
-      document.documentElement.appendChild(box);
-    }
+    if (box) return box;
+    box = document.createElement("div");
+    box.id = "__lp_console";
+    box.style.cssText = "position:fixed;left:0;right:0;bottom:0;max-height:38%;overflow:auto;z-index:2147483647;font:12px/1.45 ui-monospace,monospace;background:rgba(12,12,16,.94);color:#e9e9ef;border-top:1px solid #ffffff22;display:none";
+    const top = document.createElement("div");
+    top.style.cssText = "position:sticky;top:0;display:flex;align-items:center;gap:8px;padding:6px 10px;background:rgba(12,12,16,.98);border-bottom:1px solid #ffffff14";
+    const title = document.createElement("span");
+    title.textContent = "Console";
+    title.style.cssText = "opacity:.55;letter-spacing:.09em;text-transform:uppercase;font-size:10.5px;font-weight:700";
+    const fix = document.createElement("button");
+    fix.type = "button";
+    fix.id = "__lp_fix";
+    fix.textContent = "Fix with Lyra";
+    fix.style.cssText = "margin-left:auto;display:none;cursor:pointer;font:inherit;font-size:11px;font-weight:700;padding:4px 10px;border-radius:999px;border:1px solid #8b5cf699;background:#8b5cf62e;color:#e2d9ff";
+    fix.onclick = () => { try { parent.postMessage({ __lyra: "fix", error: lastError }, "*"); } catch (e) {} };
+    const body = document.createElement("div");
+    body.id = "__lp_console_body";
+    body.style.cssText = "padding:6px 10px 10px";
+    top.appendChild(title);
+    top.appendChild(fix);
+    box.appendChild(top);
+    box.appendChild(body);
+    document.documentElement.appendChild(box);
+    return box;
+  };
+  const log = (kind, args) => {
+    const box = ensureBar();
     box.style.display = "block";
     const line = document.createElement("div");
     line.style.cssText = "white-space:pre-wrap;word-break:break-word;color:" + (kind === "error" ? "#ff8a8a" : kind === "warn" ? "#ffd479" : "#cfe3ff");
@@ -61,8 +84,13 @@
       if (typeof a === "string") return a;
       try { return JSON.stringify(a); } catch { return String(a); }
     }).join(" ");
-    box.appendChild(line);
+    document.getElementById("__lp_console_body").appendChild(line);
     box.scrollTop = box.scrollHeight;
+    if (kind === "error") {
+      if (!lastError) lastError = line.textContent.slice(0, 400);
+      const fix = document.getElementById("__lp_fix");
+      if (fix) fix.style.display = "inline-block";
+    }
   };
   for (const k of ["log", "info", "warn", "error"]) {
     const orig = console[k].bind(console);
@@ -118,6 +146,51 @@ ${userJs}
     return `${base("")}${code}${CONSOLE_JS}</body></html>`;
   }
 
+  // Push a message into the chat composer and send it, the way a person would.
+  function composer() {
+    return (
+      document.querySelector("textarea") ||
+      document.querySelector('[contenteditable="true"]') ||
+      document.querySelector('[data-testid="input-message"]')
+    );
+  }
+
+  function fillComposer(text) {
+    const el = composer();
+    if (!el) return false;
+    el.focus();
+    if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
+      const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, "value").set;
+      setter.call(el, text);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    } else {
+      el.textContent = text;
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, data: text, inputType: "insertText" }));
+    }
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;
+  }
+
+  function sendComposer() {
+    const btn =
+      document.querySelector('[data-testid="button-send"]') ||
+      [...document.querySelectorAll("button")].find((b) => /send/i.test(b.getAttribute("aria-label") || ""));
+    if (btn && !btn.disabled) return btn.click(), true;
+    return false;
+  }
+
+  function fixPrompt(lang, code, error) {
+    const body = String(code || "").slice(0, 7000);
+    const cut = body.length < String(code || "").length ? "\n… (code truncated, ask me for the rest if needed)" : "";
+    return (
+      "The code you gave me crashes when I run it in the browser. Fix the bug and reply with the complete corrected code, ready to run.\n\n" +
+      "Error from the console:\n" +
+      error +
+      "\n\nHere is the exact code I ran:\n```" + (lang || "") + "\n" + body + cut + "\n```"
+    );
+  }
+
   function opener(lang, getCode) {
     const w = document.createElement("div");
     w.className = "lp-wrap";
@@ -144,9 +217,27 @@ ${userJs}
     };
     render();
 
+    const onFix = (e) => {
+      if (e.source !== frame.contentWindow || !e.data || e.data.__lyra !== "fix") return;
+      const text = fixPrompt(lang, getCode(), String(e.data.error || "Script error"));
+      close();
+      if (!fillComposer(text)) {
+        alert(T("Open a chat first, then press Fix again.", "Abre uma conversa primeiro e volta a carregar em Corrigir."));
+        return;
+      }
+      // One tick for React to register the value before the send button enables.
+      setTimeout(() => {
+        if (!sendComposer()) {
+          const el = composer();
+          el?.focus?.();
+        }
+      }, 120);
+    };
+    addEventListener("message", onFix);
     const close = () => {
       w.remove();
       removeEventListener("keydown", key);
+      removeEventListener("message", onFix);
     };
     const key = (e) => {
       if (e.key === "Escape") close();
@@ -246,13 +337,35 @@ ${userJs}
     if (!btn.querySelector("span")) btn.appendChild(document.createElement("span"));
   }
 
-  function scan() {
-    document.querySelectorAll('[data-testid="code-block"]').forEach(enhance);
+  function scan(root) {
+    const scope = root && root.querySelectorAll ? root : document;
+    scope.querySelectorAll('[data-testid="code-block"]').forEach(enhance);
+    if (root && root.matches && root.matches('[data-testid="code-block"]')) enhance(root);
   }
 
-  new MutationObserver(scan).observe(document.documentElement, { childList: true, subtree: true, characterData: true });
-  scan();
-  // A last pass after first paint, for blocks that were still streaming in.
-  addEventListener("load", () => setTimeout(scan, 300));
+  // Streaming replies fire hundreds of mutations a second. Touching the whole
+  // document on each one is what made long chats crawl on a phone, so only the
+  // nodes that were actually added get looked at, and a full sweep is rate
+  // limited to twice a second.
+  let sweepAt = 0;
+  function scheduleSweep() {
+    const now = Date.now();
+    if (now - sweepAt < 500) return;
+    sweepAt = now;
+    scan(document);
+  }
+
+  new MutationObserver((records) => {
+    if (document.hidden) return;
+    for (const r of records) {
+      for (const node of r.addedNodes) {
+        if (node.nodeType === 1) scan(node);
+      }
+    }
+    scheduleSweep();
+  }).observe(document.documentElement, { childList: true, subtree: true });
+
+  scan(document);
+  addEventListener("load", () => setTimeout(() => scan(document), 300));
   window.__LYRA_PREVIEW__ = { open: opener, scan };
 })();

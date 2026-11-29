@@ -569,6 +569,17 @@
     b.onclick = openLive;
     mic.closest("span, div")?.parentElement === mic.parentElement ? mic.parentElement.insertBefore(b, mic) : mic.insertAdjacentElement("beforebegin", b);
   };
-  new MutationObserver(addBtn).observe(document.documentElement, { childList: true, subtree: true });
+  // One check per frame at most: streaming replies mutate the DOM constantly and
+  // this used to run on every single change.
+  let queued = false;
+  const queueBtn = () => {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => {
+      queued = false;
+      addBtn();
+    });
+  };
+  new MutationObserver(queueBtn).observe(document.documentElement, { childList: true, subtree: true });
   addBtn();
 })();
