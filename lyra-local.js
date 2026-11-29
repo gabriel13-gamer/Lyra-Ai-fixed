@@ -20,7 +20,7 @@
   if (window.__LYRA_LOCAL__) return;
 
   // Make sure visitors always run the newest Lyra: if the published version changed, reload once.
-  const LYRA_VERSION = "8";
+  const LYRA_VERSION = "9";
   if (/^https?:$/.test(location.protocol))
     fetch("./version.json?t=" + Date.now(), { cache: "no-store" })
       .then((r) => (r.ok ? r.json() : null))
@@ -989,6 +989,17 @@
       signal?.addEventListener("abort", () => (clearTimeout(t), reject(new DOMException("Aborted", "AbortError"))), { once: true });
     });
 
+  // Lyra 1's engine order. Pollinations' free tier allows one reply every 45 seconds,
+  // so while it cools down Lyra starts with the other free engines instead.
+  function fastCfg(codey) {
+    const engine = (m) => ({ ...PROVIDERS.llm7, provider: "llm7", model: m });
+    const free = { ...PROVIDERS.free, provider: "free" };
+    const others = codey ? [engine("codestral-latest"), engine("gpt-oss:20b")] : [engine("gpt-oss:20b"), engine("mistral-Nemo-Instruct-2407")];
+    const cooling = Date.now() < (LS.get("lyra.freeCool", 0) || 0);
+    const list = cooling ? [...others, free] : [free, ...others];
+    return { ...list[0], hedge: list.slice(1), hedgeDelay: cooling ? 1500 : 3000 };
+  }
+
   // Speed: start the main engine, and if it hasn't started answering after a few
   // seconds, start the next one too. The first to answer wins; the others are cancelled.
   function hedged(messages, opts, list, delay) {
@@ -1548,13 +1559,8 @@
       }
       const prompt = (md === "continue" ? "" : lastUser?.content || "").trim();
       if (!preset.model && cfg.provider === "free") {
-        const engine = (m) => ({ ...PROVIDERS.llm7, provider: "llm7", model: m });
         const codey = preset.id === "code" || /```|\b(code|function|bug|error|debug|python|javascript|typescript|java|c\+\+|html|css|sql|react|regex|api|script|código|programa)\b/i.test(lastUser?.content || "");
-        const others = codey ? [engine("codestral-latest"), engine("gpt-oss:20b")] : [engine("gpt-oss:20b"), engine("mistral-Nemo-Instruct-2407")];
-        // Pollinations' free tier allows one reply every 45 seconds, so while it cools down, start with the other engines.
-        const cooling = Date.now() < (LS.get("lyra.freeCool", 0) || 0);
-        const list = cooling ? [...others, cfg] : [cfg, ...others];
-        cfg = { ...list[0], hedge: list.slice(1), hedgeDelay: cooling ? 2500 : 5000 };
+        cfg = fastCfg(codey);
       }
       const tool = md === "continue" ? null : userMsg?.meta?.force_tool || lastUser?.meta?.force_tool || null;
       const st = S.settings || {};
@@ -1643,7 +1649,9 @@
         const onWait = (sec) => {
           if (waiting) return;
           waiting = true;
-          send({ type: "tool_start", name: "queue", label: cfg.apiKey ? "The model is busy, retrying" : "Lyra is busy, retrying", detail: `retrying in about ${sec}s` });
+          // Lyra switches engines quietly; only keyed models show a notice.
+          if (cfg.apiKey) send({ type: "tool_start", name: "queue", label: "The model is busy, retrying", detail: `retrying in about ${sec}s` });
+          else waiting = false;
         };
         const onFallback = () => (asst.meta.model = `Lyra Free (${preset.label} unavailable)`);
         for await (const chunk of llmStream(messages, { signal: upstream.signal, onWait, onFallback, cfg })) {
@@ -1839,7 +1847,21 @@
   }
 
   // ------------------------------------------------------------ public API
+  // Short spoken replies for Live voice mode, using the same fast engines as chat.
+  async function* quickReply(history, { signal, lang } = {}) {
+    const a = currentAccount();
+    const sys =
+      "You are Lyra 1, the AI model of Lyra AI, created by Gabriel Gonçalves. You are in a live voice conversation" +
+      (a ? ` with ${firstName(a.name)}` : "") +
+      ". Speak naturally and warmly, like a friend on a call. Keep replies short: one to three sentences unless asked for more. " +
+      "Never use markdown, lists, code blocks, emojis or links, because your words are read aloud. " +
+      "Always reply in the language the user speaks" + (lang ? ` (their device language is ${lang})` : "") + ". " +
+      "If asked, you run on open-source AI models; never claim to be ChatGPT, Claude or another company's model.";
+    yield* llmStream([{ role: "system", content: sys }, ...history.slice(-12)], { signal, cfg: fastCfg(false), maxTokens: 300 });
+  }
+
   window.__LYRA_LOCAL__ = {
+    quickReply,
     get mode() {
       return mode;
     },
