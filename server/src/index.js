@@ -13,6 +13,8 @@
  *   TOKEN_PEPPER    any random string; salts session tokens and fake salts
  */
 
+import { connect } from "cloudflare:sockets";
+
 const CODE_TTL_MS = 15 * 60 * 1000;
 const RESEND_COOLDOWN_MS = 30 * 1000;
 const MAX_ATTEMPTS = 5;
@@ -277,9 +279,20 @@ async function sendCode(env, { to, name, code, purpose }) {
     return { delivered: false, dev: true };
   }
 
-  const from = env.MAIL_FROM_EMAIL;
+  const from = env.MAIL_FROM_EMAIL || env.SMTP_USER;
   const fromName = env.MAIL_FROM_NAME || "Lyra";
   if (!from) throw fail("The mail service isn't configured yet.", 500);
+
+  // Your own mailbox over SMTP: no email provider account needed.
+  if (env.SMTP_USER && env.SMTP_PASS) {
+    try {
+      await smtpSend(env, { from, fromName, to, subject, html, text });
+      return { delivered: true, via: "smtp" };
+    } catch (err) {
+      console.error("smtp failed:", err && err.message);
+      throw fail("The code couldn't be emailed right now. Try again in a minute.", 502);
+    }
+  }
 
   if (env.BREVO_API_KEY) {
     const r = await fetch("https://api.brevo.com/v3/smtp/email", {
@@ -342,6 +355,145 @@ const bearer = (request) => {
   const h = request.headers.get("Authorization") || "";
   return h.startsWith("Bearer ") ? h.slice(7).trim() : "";
 };
+
+// --------------------------------------------------------------- SMTP client
+// Talks to your own mailbox directly (Gmail, Outlook, Fastmail, a VPS...) so no
+// third-party email service is involved. Port 465 is TLS from the start,
+// 587 upgrades with STARTTLS, 25 sends in the clear (only for local testing).
+
+const SMTP_TIMEOUT_MS = 15000;
+
+async function smtpSend(env, { from, fromName, to, subject, html, text }) {
+  const host = env.SMTP_HOST || "smtp.gmail.com";
+  const port = Number(env.SMTP_PORT || 465);
+  const implicitTLS = port === 465;
+  const socket = connect({ hostname: host, port }, { secureTransport: implicitTLS ? "on" : "off" });
+  const writer = socket.writable.getWriter();
+  const reader = socket.readable.getReader();
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+  let buffer = "";
+
+  const withTimeout = (promise, what) =>
+    Promise.race([
+      promise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error(`${what} timed out`)), SMTP_TIMEOUT_MS)),
+    ]);
+
+  async function readReply() {
+    let lines = "";
+    for (;;) {
+      const cut = buffer.indexOf("\r\n");
+      if (cut >= 0) {
+        const line = buffer.slice(0, cut);
+        buffer = buffer.slice(cut + 2);
+        lines += line + "\n";
+        if (/^\d{3} /.test(line)) {
+          const code = Number(line.slice(0, 3));
+          if (code < 400 && /^-/.test(line.slice(3, 4))) continue;
+          return { code, text: lines };
+        }
+        continue;
+      }
+      const { value, done } = await withTimeout(reader.read(), "smtp read");
+      if (done) throw new Error("smtp connection closed");
+      buffer += dec.decode(value, { stream: true });
+    }
+  }
+
+  const send = async (line) => {
+    await writer.write(enc.encode(line + "\r\n"));
+  };
+  const cmd = async (line, allow) => {
+    await send(line);
+    const r = await readReply();
+    if (!allow.includes(r.code)) throw new Error(`smtp ${r.code} after ${line.split(" ")[0]}: ${r.text.trim()}`);
+    return r;
+  };
+
+  const helo = () => cmd(`EHLO lyra.local`, [250]);
+  const close = async () => {
+    try {
+      await writer.write(enc.encode("QUIT\r\n"));
+    } catch {}
+    try {
+      await writer.close();
+    } catch {}
+    try {
+      reader.cancel();
+    } catch {}
+  };
+
+  try {
+    const greet = await readReply();
+    if (greet.code !== 220) throw new Error(`smtp ${greet.code} greeting`);
+
+    let caps = await helo();
+    if (!implicitTLS && env.SMTP_TLS !== "off") {
+      if (!/STARTTLS/i.test(caps.text)) throw new Error("server doesn't offer STARTTLS");
+      await cmd("STARTTLS", [220]);
+      await socket.startTls();
+      caps = await helo();
+    }
+
+    if (env.SMTP_PASS) {
+      const b64 = (s) => btoa(unescape(encodeURIComponent(s)));
+      const mech = /AUTH[^\n]*PLAIN/i.test(caps.text) && !/AUTH[^\n]*LOGIN/i.test(caps.text) ? "PLAIN" : "LOGIN";
+      if (mech === "PLAIN") {
+        await cmd(`AUTH PLAIN ${b64(`\u0000${env.SMTP_USER}\u0000${env.SMTP_PASS}`)}`, [235]);
+      } else {
+        await cmd("AUTH LOGIN", [334]);
+        await cmd(b64(env.SMTP_USER), [334]);
+        await cmd(b64(env.SMTP_PASS), [235]);
+      }
+    }
+
+    await cmd(`MAIL FROM:<${from}>`, [250]);
+    await cmd(`RCPT TO:<${to}>`, [250, 251]);
+    await cmd("DATA", [354]);
+    const message = buildMessage({ from, fromName, to, subject, html, text });
+    // Dot-stuffing keeps lines that start with a period intact.
+    await send(message.replace(/\r\n\./g, "\r\n..") + "\r\n.");
+    const done = await readReply();
+    if (done.code !== 250) throw new Error(`smtp ${done.code} after DATA`);
+    return true;
+  } finally {
+    await close();
+  }
+}
+
+function buildMessage({ from, fromName, to, subject, html, text }) {
+  const boundary = `lyra-${[...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+  const b64 = (s) => btoa(unescape(encodeURIComponent(s)));
+  const wrap = (s) => (s.match(/.{1,76}/g) || []).join("\r\n");
+  const encodeHeader = (s) => (/^[\x20-\x7e]*$/.test(s) ? s : `=?UTF-8?B?${b64(s)}?=`);
+  const domain = (from.split("@")[1] || "localhost").trim();
+  const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}@${domain}`;
+  return [
+    `From: ${encodeHeader(fromName)} <${from}>`,
+    `To: <${to}>`,
+    `Subject: ${encodeHeader(subject)}`,
+    `Date: ${new Date().toUTCString()}`,
+    `Message-ID: <${id}>`,
+    "MIME-Version: 1.0",
+    `Content-Type: multipart/alternative; boundary="${boundary}"`,
+    "",
+    `--${boundary}`,
+    'Content-Type: text/plain; charset="utf-8"',
+    "Content-Transfer-Encoding: base64",
+    "",
+    wrap(b64(text)),
+    "",
+    `--${boundary}`,
+    'Content-Type: text/html; charset="utf-8"',
+    "Content-Transfer-Encoding: base64",
+    "",
+    wrap(b64(html)),
+    "",
+    `--${boundary}--`,
+    "",
+  ].join("\r\n");
+}
 
 // --------------------------------------------------------------------- helpers
 

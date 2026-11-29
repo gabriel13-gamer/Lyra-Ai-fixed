@@ -15,16 +15,28 @@ What it does:
 
 Runs on Cloudflare Workers with D1, free plan.
 
-## 1. Create the mailbox that sends the codes
+## 1. Use your own mailbox
 
-Use any address you control (a new Gmail is fine).
+No email provider needed: the service signs in to your mailbox over SMTP and sends
+the codes itself, so they come from your address.
 
-Sign up at [brevo.com](https://www.brevo.com) — free plan, 300 emails a day — and
-verify that address as a sender (Transactional → Settings → Senders). Then copy an
-API key from SMTP & API → API Keys.
+Gmail: turn on 2-Step Verification, then create an App Password
+(Google Account → Security → App passwords). Use that 16-character password, not
+your normal one. Gmail then allows about 500 messages a day.
 
-Resend works too: set `RESEND_API_KEY` instead of `BREVO_API_KEY`. Its free plan is
-3,000 emails a month but sending to arbitrary recipients needs a verified domain.
+Other providers work too — put the host in `SMTP_HOST` / `SMTP_PORT`:
+
+| Mailbox | Host | Port |
+| --- | --- | --- |
+| Gmail | smtp.gmail.com | 465 |
+| Outlook / Hotmail | smtp-mail.outlook.com | 587 |
+| Fastmail | smtp.fastmail.com | 465 |
+| Your own domain | mail.yourdomain.com | 465 or 587 |
+
+Port 465 is encrypted from the start, 587 upgrades with STARTTLS, both automatic.
+
+Brevo and Resend also still work if you'd rather use a key (`BREVO_API_KEY` or
+`RESEND_API_KEY`); SMTP is simply checked first.
 
 ## 2. Deploy
 
@@ -36,10 +48,11 @@ wrangler login
 wrangler d1 create lyra-auth     # copy the database_id it prints into wrangler.toml
 wrangler d1 execute lyra-auth --remote --file=./schema.sql
 
-wrangler secret put BREVO_API_KEY
+wrangler secret put SMTP_USER     # the mailbox address
+wrangler secret put SMTP_PASS     # Gmail app password
 wrangler secret put TOKEN_PEPPER  # any long random string
 
-# edit wrangler.toml: MAIL_FROM_EMAIL, ALLOWED_ORIGINS
+# edit wrangler.toml: MAIL_FROM_EMAIL, SMTP_HOST, SMTP_PORT, ALLOWED_ORIGINS
 wrangler deploy
 ```
 
@@ -67,6 +80,9 @@ screen" note should be gone.
 ```bash
 wrangler d1 execute lyra-auth --local --file=./schema.sql
 wrangler dev --local --port 8787 --var DEV_MODE:1 --var ALLOWED_ORIGINS:http://localhost:8123
+
+# To exercise real SMTP against a throwaway server on port 2525:
+#   SMTP_HOST=127.0.0.1 SMTP_PORT=2525 SMTP_TLS=off SMTP_USER=you@example.com SMTP_PASS=x
 ```
 
 With `DEV_MODE=1` nothing is emailed; the code is printed in the terminal instead.
