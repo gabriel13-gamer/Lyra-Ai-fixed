@@ -56,4 +56,18 @@ window.LYRA_CONFIG = {
     serviceId: "",
     templateId: "",
   },
+
+  /*
+   * Private account + code service (optional).
+   *
+   * When this is set, sign-up, sign-in and "Forgot password?" go through that
+   * service. It mails the 6-digit codes itself and keeps the accounts, so the
+   * same login works on every device. Leave it empty to stay browser-only.
+   *
+   * The service lives in the "server" folder and is deployed separately with
+   * Cloudflare Workers (free plan). Its URL is not linked anywhere on the site.
+   */
+  api: {
+    baseUrl: "",
+  },
 };

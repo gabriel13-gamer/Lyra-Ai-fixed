@@ -1,0 +1,18 @@
+name = "lyra-auth"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+# Free plan is enough: D1 free tier (5M row reads/day, 100k writes/day).
+[[d1_databases]]
+binding = "DB"
+database_name = "lyra-auth"
+database_id = "00000000-0000-0000-0000-000000000000"
+
+[vars]
+# Where the site runs from. Add more separated by commas (e.g. http://localhost:8123 for local testing).
+ALLOWED_ORIGINS = "https://gabriel13-gamer.github.io"
+# The address your emails are sent from, once verified with the mail provider.
+MAIL_FROM_EMAIL = "REPLACE_WITH_YOUR_EMAIL"
+MAIL_FROM_NAME = "Lyra"
+# Set to "1" only while testing locally: codes come back in the API response instead of by email.
+DEV_MODE = "0"

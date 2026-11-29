@@ -20,7 +20,7 @@
   if (window.__LYRA_LOCAL__) return;
 
   // Make sure visitors always run the newest Lyra: if the published version changed, reload once.
-  const LYRA_VERSION = "11";
+  const LYRA_VERSION = "12";
   if (/^https?:$/.test(location.protocol))
     fetch("./version.json?t=" + Date.now(), { cache: "no-store" })
       .then((r) => (r.ok ? r.json() : null))
@@ -1931,6 +1931,23 @@
         return a ? { name: a.name, first_name: firstName(a.name), email: a.email } : null;
       },
       exists: (email) => !!acctByEmail(email),
+      // Adopt an account that lives on the private service: mirror it here so
+      // chats, settings and the signed-in session work off the same id.
+      async adopt({ id, name, email, salt, hash }) {
+        if (!id) throw new Error("That account details are incomplete.");
+        const rec = {
+          id,
+          name: String(name || "").slice(0, 60),
+          email: normEmail(email),
+          salt: salt || "",
+          hash: hash || "",
+          created_at: now(),
+          pending: false,
+        };
+        saveAccounts([...accounts().filter((x) => x.id !== id), rec]);
+        await switchAccount(id, true);
+        return publicUser(rec);
+      },
       requestReset,
       checkReset: async (e, c) => (await checkReset(e, c), true),
       resetPassword,

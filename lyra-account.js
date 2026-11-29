@@ -165,6 +165,10 @@
         setErr(f, "");
         try {
           who = await A().requestReset(email);
+          if (who.sent) {
+            stepCode(null, false);
+            return;
+          }
           let shown = false;
           if (emailReady()) {
             try {
@@ -192,7 +196,8 @@
       const note = showCode
         ? `<div class="la-note">${failed ? "The email couldn't be sent right now." : "Email sending isn't set up on this site yet."} Your code is <b>${showCode}</b></div>`
         : "";
-      m.body.innerHTML = `${steps(2)}<div class="la-step"><div class="la-ico">${ICONS.mail}</div><div class="la-h">${showCode ? "Here's your code" : "Check your email"}, ${esc(who.first_name || who.name)}</div>
+      const whoName = esc(who.first_name || who.name || "");
+      m.body.innerHTML = `${steps(2)}<div class="la-step"><div class="la-ico">${ICONS.mail}</div><div class="la-h">${showCode ? "Here's your code" : "Check your email"}${whoName ? `, ${whoName}` : ""}</div>
 <div class="la-p">${showCode ? "Enter the 6-digit code for" : "We sent a 6-digit code to"} <b>${esc(who.email)}</b>. It expires in 15 minutes.</div>${note}
 <form><div class="la-code">${Array.from({ length: 6 }, (_, i) => `<input class="la-in" inputmode="numeric" maxlength="1" autocomplete="${i ? "off" : "one-time-code"}" aria-label="Digit ${i + 1}" data-testid="input-code-${i}">`).join("")}</div>
 <button class="la-btn" type="submit" data-testid="button-code-verify">Verify code</button><div class="la-err"></div></form>
@@ -352,6 +357,7 @@
 
   // ------------------------------------------------------------ confirm email on sign-up
   async function mailVerify(who) {
+    if (who && who.sent) return true; // the private service already mailed it
     if (!who.code || !emailReady()) return false;
     try {
       await sendEmail({
@@ -380,7 +386,7 @@
       const note = show
         ? `<div class="la-note">${emailReady() ? "The email couldn't be sent right now." : "Email sending isn't set up on this site yet, so here is your code:"} <b>${who.code}</b></div>`
         : "";
-      m.body.innerHTML = `<div class="la-steps"><i class="on"></i><i class="on"></i><i></i></div><div class="la-step"><div class="la-ico">${ICONS.mail}</div><div class="la-h">Confirm it's you, ${first}</div>
+      m.body.innerHTML = `<div class="la-steps"><i class="on"></i><i class="on"></i><i></i></div><div class="la-step"><div class="la-ico">${ICONS.mail}</div><div class="la-h">Confirm it's you${first ? `, ${first}` : ""}</div>
 <div class="la-p">${sent ? "We sent a 6-digit code to" : "Enter the 6-digit code for"} <b>${esc(who.email)}</b>. It expires in 15 minutes.</div>${note}
 <form>${CODE_HTML("verify")}<button class="la-btn" type="submit" data-testid="button-verify">Confirm email</button><div class="la-err"></div></form>
 <button class="la-link" type="button" data-resend data-testid="button-verify-resend">Send a new code</button></div>`;
