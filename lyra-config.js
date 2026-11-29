@@ -16,7 +16,8 @@
  * 4. Account → General → copy your Public Key.
  * 5. Paste the three values below and commit. The public key is safe to publish.
  *
- * Until these are filled in, "Forgot password" shows the reset code on screen instead of emailing it.
+ * The same template sends sign-up confirmation codes and password reset codes.
+ * Until these are filled in, Lyra shows the code on screen instead of emailing it.
  */
 window.LYRA_CONFIG = {
   emailjs: {

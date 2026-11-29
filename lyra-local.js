@@ -20,7 +20,7 @@
   if (window.__LYRA_LOCAL__) return;
 
   // Make sure visitors always run the newest Lyra: if the published version changed, reload once.
-  const LYRA_VERSION = "5";
+  const LYRA_VERSION = "6";
   if (/^https?:$/.test(location.protocol))
     fetch("./version.json?t=" + Date.now(), { cache: "no-store" })
       .then((r) => (r.ok ? r.json() : null))
@@ -39,6 +39,7 @@
   // Providers with an OpenAI-compatible /chat/completions endpoint that allow browser (CORS) calls.
   const PROVIDERS = {
     free: { label: "Lyra Free", endpoint: "https://text.pollinations.ai/openai", model: "openai", noKey: true },
+    llm7: { label: "LLM7 Free", endpoint: "https://api.llm7.io/v1/chat/completions", model: "gpt-oss:20b", noKey: true },
     pollinations: { label: "Pollinations", endpoint: "https://gen.pollinations.ai/v1/chat/completions", model: "openai/gpt-5.4-nano", keyUrl: "https://enter.pollinations.ai" },
     openrouter: { label: "OpenRouter", endpoint: "https://openrouter.ai/api/v1/chat/completions", model: "openrouter/auto", keyUrl: "https://openrouter.ai/keys" },
     groq: { label: "Groq", endpoint: "https://api.groq.com/openai/v1/chat/completions", model: "llama-3.3-70b-versatile", keyUrl: "https://console.groq.com/keys" },
@@ -202,35 +203,78 @@
     dispatchEvent(new CustomEvent("lyra:account", { detail: currentAccount() ? publicUser(currentAccount()) : null }));
   }
 
+  // One-time 6-digit codes (email confirmation and password reset): hashed, 15 minutes, 5 tries.
+  async function makeCode() {
+    const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1000000).padStart(6, "0");
+    const salt = newSalt();
+    return { code, rec: { salt, hash: await pbkdf2(code, salt, 20000), at: Date.now(), exp: Date.now() + 15 * 60000, tries: 0 } };
+  }
+  async function checkCode(a, field, code) {
+    const r = a && a[field];
+    if (!r) fail("Ask for a new code first.");
+    if (Date.now() > r.exp) fail("That code has expired. Ask for a new one.");
+    if (r.tries >= 5) fail("Too many wrong tries. Ask for a new code.");
+    const ok = sameHash(await pbkdf2(String(code || "").replace(/\D/g, ""), r.salt, 20000), r.hash);
+    if (!ok) {
+      updateAccount(a.id, { [field]: { ...r, tries: r.tries + 1 } });
+      fail(`That code isn't right. ${4 - r.tries > 0 ? `${4 - r.tries} tries left.` : "Ask for a new code."}`);
+    }
+    return a;
+  }
+  // New accounts stay pending until the 6-digit code sent to their email is entered.
+  async function sendVerify(a) {
+    const { code, rec } = await makeCode();
+    updateAccount(a.id, { verify: rec });
+    const detail = { name: a.name, first_name: firstName(a.name), email: a.email, code };
+    dispatchEvent(new CustomEvent("lyra:verify", { detail }));
+    return detail;
+  }
   async function register({ name, email, password }) {
     name = String(name || "").trim().slice(0, 60);
     email = normEmail(email);
     if (!name) fail("Please tell Lyra your name.");
     if (!validEmail(email)) fail("Please enter a valid email address.");
     if (String(password || "").length < 8) fail("Your password needs at least 8 characters.");
-    if (acctByEmail(email)) fail("There's already a Lyra account with that email. Sign in instead.", 409);
+    const old = acctByEmail(email);
+    if (old && !old.pending) fail("There's already a Lyra account with that email. Sign in instead.", 409);
     const salt = newSalt();
-    const acct = { id: uid("u"), name, email, salt, hash: await pbkdf2(password, salt), created_at: now() };
-    saveAccounts([...accounts(), acct]);
+    const acct = { id: old ? old.id : uid("u"), name, email, salt, hash: await pbkdf2(password, salt), created_at: now(), pending: true };
+    saveAccounts([...accounts().filter((x) => x.id !== acct.id), acct]);
+    await sendVerify(acct);
+    fail(`Almost done. Enter the 6-digit code we sent to ${email} to confirm it's you.`, 428);
+  }
+  async function resendVerify(email) {
+    const a = acctByEmail(email);
+    if (!a || !a.pending) fail("That account is already confirmed. Sign in instead.");
+    if (a.verify && Date.now() - a.verify.at < 30000) fail("A code was just sent. Wait a few seconds before asking for a new one.", 429);
+    return sendVerify(a);
+  }
+  async function verifyEmail(email, code) {
+    const a = await checkCode(acctByEmail(email), "verify", code);
+    updateAccount(a.id, { pending: false, verify: null, verified_at: now() });
     // Bring the guest's chats along into the first account created on this device.
     await ensureLoaded();
     const guest = !sessionId() && S.conversations.length ? S : null;
-    await switchAccount(acct.id, true);
+    await switchAccount(a.id, true);
     if (guest) {
-      S = { ...guest, user: publicUser(acct) };
+      S = { ...guest, user: publicUser(a) };
       await save(true);
       try {
         await idbSet("state", freshState());
       } catch {}
     }
-    setTimeout(() => dispatchEvent(new CustomEvent("lyra:registered", { detail: publicUser(acct) })), 0);
-    return publicUser(acct);
+    dispatchEvent(new CustomEvent("lyra:registered", { detail: publicUser(a) }));
+    return publicUser(a);
   }
   async function login({ email, password, remember = true }) {
     const a = acctByEmail(email);
     // Same work either way so timing doesn't reveal which emails exist.
     const h = await pbkdf2(String(password || ""), a ? a.salt : "00".repeat(16));
     if (!a || !sameHash(h, a.hash)) fail("That email and password don't match. Try again or reset your password.", 401);
+    if (a.pending) {
+      await sendVerify(a);
+      fail("Confirm your email first. Enter the 6-digit code we sent you.", 428);
+    }
     await switchAccount(a.id, remember);
     return publicUser(a);
   }
@@ -250,31 +294,17 @@
   async function requestReset(email) {
     const a = acctByEmail(email);
     if (!a) fail("There's no Lyra account with that email on this device.", 404);
-    const recent = a.reset && Date.now() - a.reset.at < 30000;
-    if (recent) fail("A code was just sent. Wait a few seconds before asking for a new one.", 429);
-    const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1000000).padStart(6, "0");
-    const salt = newSalt();
-    updateAccount(a.id, { reset: { salt, hash: await pbkdf2(code, salt, 20000), at: Date.now(), exp: Date.now() + 15 * 60000, tries: 0 } });
+    if (a.reset && Date.now() - a.reset.at < 30000) fail("A code was just sent. Wait a few seconds before asking for a new one.", 429);
+    const { code, rec } = await makeCode();
+    updateAccount(a.id, { reset: rec });
     return { name: a.name, first_name: firstName(a.name), email: a.email, code };
   }
-  async function checkReset(email, code) {
-    const a = acctByEmail(email);
-    const r = a && a.reset;
-    if (!r) fail("Ask for a new code first.");
-    if (Date.now() > r.exp) fail("That code has expired. Ask for a new one.");
-    if (r.tries >= 5) fail("Too many wrong tries. Ask for a new code.");
-    const ok = sameHash(await pbkdf2(String(code || "").replace(/\D/g, ""), r.salt, 20000), r.hash);
-    if (!ok) {
-      updateAccount(a.id, { reset: { ...r, tries: r.tries + 1 } });
-      fail(`That code isn't right. ${4 - r.tries > 0 ? `${4 - r.tries} tries left.` : "Ask for a new code."}`);
-    }
-    return a;
-  }
+  const checkReset = (email, code) => checkCode(acctByEmail(email), "reset", code);
   async function resetPassword(email, code, password) {
     const a = await checkReset(email, code);
     if (String(password || "").length < 8) fail("Your new password needs at least 8 characters.");
     const salt = newSalt();
-    updateAccount(a.id, { salt, hash: await pbkdf2(password, salt), reset: null });
+    updateAccount(a.id, { salt, hash: await pbkdf2(password, salt), reset: null, pending: false, verify: null });
     await switchAccount(a.id, true);
     return publicUser(a);
   }
@@ -391,55 +421,62 @@
   // The other models run on Pollinations too, but need the visitor to sign in with
   // Pollinations and spend their own Pollen. "free" marks models that Pollinations
   // doesn't mark as paid-only, so free Quest Pollen can pay for them.
+  const FREE_GROUP = "Lyra · free, no sign-in";
+  const OPEN_GROUP = "More free models · no sign-in";
   const PRESETS = [
-    { id: "smart", label: "Lyra Smart", desc: "Free · Balanced for everyday questions", group: "Lyra · free, no sign-in" },
-    { id: "fast", label: "Lyra Fast", desc: "Free · Quick, to-the-point answers", group: "Lyra · free, no sign-in" },
-    { id: "reason", label: "Lyra Reason", desc: "Free · Thinks step by step on hard problems", group: "Lyra · free, no sign-in" },
-    { id: "creative", label: "Lyra Creative", desc: "Free · Writing, stories and brainstorming", group: "Lyra · free, no sign-in" },
-    { id: "code", label: "Lyra Code", desc: "Free · Programming, debugging and reviews", group: "Lyra · free, no sign-in" },
-    { id: "tutor", label: "Lyra Tutor", desc: "Free · Patient explanations and practice", group: "Lyra · free, no sign-in" },
-    { id: "claude-opus-5.5", label: "Claude Opus 5.5", model: "anthropic/claude-opus-5.5", vendor: "Anthropic", tier: "paid", blurb: "Anthropic's most capable model" },
-    { id: "claude-sonnet-5.5", label: "Claude Sonnet 5.5", model: "anthropic/claude-sonnet-5.5", vendor: "Anthropic", tier: "paid", blurb: "Fast, sharp everyday reasoning" },
-    { id: "claude-haiku-4.5", label: "Claude Haiku 4.5", model: "anthropic/claude-haiku-4.5", vendor: "Anthropic", tier: "paid", blurb: "Small, quick and light" },
-    { id: "gpt-6-luna", label: "GPT-6 Luna", model: "openai/gpt-6-luna", vendor: "OpenAI", tier: "open", blurb: "OpenAI's fast everyday model" },
-    { id: "gpt-5.4", label: "GPT-5.4", model: "openai/gpt-5.4", vendor: "OpenAI", tier: "free", blurb: "Strong reasoning for hard tasks" },
-    { id: "gemini-3.1-pro", label: "Gemini 3.1 Pro", model: "google/gemini-3.1-pro-preview", vendor: "Google Gemini", tier: "paid", blurb: "Google's top reasoning model" },
-    { id: "gemini-3-flash", label: "Gemini 3 Flash", model: "google/gemini-3-flash-preview", vendor: "Google Gemini", tier: "paid", blurb: "Fast multimodal answers" },
-    { id: "grok-4.3", label: "Grok 4.3", model: "x-ai/grok-4.3", vendor: "xAI", tier: "free", blurb: "xAI's reasoning model" },
+    { id: "smart", label: "Lyra Smart", desc: "Free · Balanced for everyday questions", group: FREE_GROUP },
+    { id: "fast", label: "Lyra Fast", desc: "Free · Quick, to-the-point answers", group: FREE_GROUP },
+    { id: "reason", label: "Lyra Reason", desc: "Free · Thinks step by step on hard problems", group: FREE_GROUP },
+    { id: "creative", label: "Lyra Creative", desc: "Free · Writing, stories and brainstorming", group: FREE_GROUP },
+    { id: "code", label: "Lyra Code", desc: "Free · Programming, debugging and reviews", group: FREE_GROUP },
+    { id: "tutor", label: "Lyra Tutor", desc: "Free · Patient explanations and practice", group: FREE_GROUP },
+    { id: "gpt-6-luna", label: "GPT-6 Luna", model: "openai/gpt-6-luna", vendor: OPEN_GROUP, tier: "open", blurb: "OpenAI's fast everyday model (Pollinations free tier)" },
+    { id: "gpt-oss-20b", label: "GPT-OSS 20B", model: "gpt-oss:20b", host: "llm7", vendor: OPEN_GROUP, tier: "open", blurb: "OpenAI's open-weight model (LLM7 free tier)" },
+    { id: "mistral-nemo", label: "Mistral Nemo", model: "mistral-Nemo-Instruct-2407", host: "llm7", vendor: OPEN_GROUP, tier: "open", blurb: "Mistral's multilingual model (LLM7 free tier)" },
+    { id: "codestral", label: "Codestral", model: "codestral-latest", host: "llm7", vendor: OPEN_GROUP, tier: "open", blurb: "Mistral's coding model (LLM7 free tier)" },
+    { id: "claude-opus-5.5", label: "Claude Opus 5.5", model: "anthropic/claude-opus-5.5", vendor: "Premium · Anthropic", tier: "paid", blurb: "Anthropic's most capable model" },
+    { id: "claude-sonnet-5.5", label: "Claude Sonnet 5.5", model: "anthropic/claude-sonnet-5.5", vendor: "Premium · Anthropic", tier: "paid", blurb: "Fast, sharp everyday reasoning" },
+    { id: "claude-haiku-4.5", label: "Claude Haiku 4.5", model: "anthropic/claude-haiku-4.5", vendor: "Premium · Anthropic", tier: "paid", blurb: "Small, quick and light" },
+    { id: "gpt-5.4", label: "GPT-5.4", model: "openai/gpt-5.4", vendor: "Premium · OpenAI", tier: "free", blurb: "Strong reasoning for hard tasks" },
+    { id: "gemini-3.1-pro", label: "Gemini 3.1 Pro", model: "google/gemini-3.1-pro-preview", vendor: "Premium · Google", tier: "paid", blurb: "Google's top reasoning model" },
+    { id: "gemini-3-flash", label: "Gemini 3 Flash", model: "google/gemini-3-flash-preview", vendor: "Premium · Google", tier: "paid", blurb: "Fast multimodal answers" },
+    { id: "grok-4.3", label: "Grok 4.3", model: "x-ai/grok-4.3", vendor: "Premium · xAI", tier: "free", blurb: "xAI's reasoning model" },
   ];
   const polliKey = () => {
     const c = aiConfig();
     return c.provider === "pollinations" && c.apiKey ? c.apiKey : "";
   };
-  const needsKey = (p) => p && p.model && p.tier !== "open" && !polliKey();
+  // Premium models cost real money on every provider, so they only show when the visitor
+  // turns them on in Settings and signs in with their own Pollinations account.
+  const showPremium = () => !!polliKey() || LS.get("lyra.showPremium", false) === true;
   function presetList() {
     const signed = !!polliKey();
-    return PRESETS.map((p) => {
+    const prem = showPremium();
+    return PRESETS.filter((p) => !p.model || p.tier === "open" || prem).map((p) => {
       if (!p.model) return { ...p, icon: p.id };
       const how =
         p.tier === "open"
-          ? signed
-            ? "Free · runs on your Pollinations account"
-            : "Free · no sign-in needed"
+          ? "Free · no sign-in"
           : signed
             ? p.tier === "paid"
               ? "Uses your Pollen · paid model"
               : "Uses your Pollen · free Quest Pollen works"
-            : p.tier === "paid"
-              ? "Sign in with Pollinations · paid Pollen"
-              : "Sign in with Pollinations · free credits work";
+            : "Needs a Pollinations account with Pollen";
       return { id: p.id, label: p.label, desc: `${p.blurb} · ${how}`, group: p.vendor, icon: "gpt", locked: !signed && p.tier !== "open" };
     });
   }
-  // The AI endpoint, key and model for one request.
+  // The AI endpoint, key and model for one request. Free models never use a key,
+  // so a signed-in account with no Pollen can't break them.
   function cfgFor(preset) {
+    const free = { ...PROVIDERS.free, provider: "free" };
     if (preset && preset.model) {
+      if (preset.host === "llm7") return { ...PROVIDERS.llm7, provider: "llm7", model: preset.model, fallback: free };
+      if (preset.tier === "open") return free;
       const key = polliKey();
-      if (key) return { provider: "pollinations", endpoint: PROVIDERS.pollinations.endpoint, model: preset.model, apiKey: key };
-      if (preset.tier === "open") return { ...PROVIDERS.free, provider: "free" };
-      throw new Error(`${preset.label} runs on Pollinations and needs you to sign in with your Pollinations account first. Pick a Lyra model to keep chatting for free.`);
+      if (key) return { provider: "pollinations", endpoint: PROVIDERS.pollinations.endpoint, model: preset.model, apiKey: key, fallback: free };
+      throw new Error(`${preset.label} is a premium model and needs a Pollinations account with Pollen. Pick one of the free models to keep chatting with no sign-in.`);
     }
-    return { ...PROVIDERS.free, provider: "free" };
+    return free;
   }
   const presetOf = (id) => PRESETS.find((p) => p.id === id) || PRESETS[0];
 
@@ -952,7 +989,7 @@
       signal?.addEventListener("abort", () => (clearTimeout(t), reject(new DOMException("Aborted", "AbortError"))), { once: true });
     });
 
-  async function llmRequest(messages, { stream = false, signal, maxTokens, onWait, cfg: cfgIn } = {}) {
+  async function llmRequest(messages, { stream = false, signal, maxTokens, onWait, onFallback: opts_onFallback, cfg: cfgIn } = {}) {
     const cfg = cfgIn || { ...PROVIDERS.free, provider: "free" };
     const payload = { model: cfg.model, messages, stream };
     if (maxTokens) payload.max_tokens = maxTokens;
@@ -1003,6 +1040,8 @@
           detail = (await res.text()).slice(0, 300);
         } catch {}
         lastErr = new Error(friendlyError(res.status, detail));
+        lastErr.status = res.status;
+        if (cfg.fallback) break;
         if (res.status !== 429 && res.status < 500) break;
         const wait = waitFor(detail) || 4 * (attempt + 1);
         onWait?.(wait);
@@ -1010,7 +1049,19 @@
       }
       throw lastErr;
     };
-    if (cfg.provider !== "free") return run();
+    if (cfg.provider !== "free") {
+      if (!cfg.fallback) return run();
+      try {
+        return await run();
+      } catch (e) {
+        if (e.name === "AbortError") throw e;
+        // Out of Pollen, rate-limited or offline: answer with Lyra's free AI instead of failing.
+        const why = e.status === 402 ? "is out of Pollen" : e.status === 429 ? "hit its free limit" : "didn't answer";
+        dispatchEvent(new CustomEvent("lyra:fallback", { detail: { from: cfg.model, why } }));
+        if (opts_onFallback) opts_onFallback(why);
+        return llmRequest(messages, { stream, signal, maxTokens, onWait });
+      }
+    }
     const job = llmQueue.then(run, run);
     llmQueue = job.then(
       (r) => r,
@@ -1104,8 +1155,8 @@
     });
 
   async function generateImage(prompt, w, h, signal, onWait) {
-    const cfg = aiConfig();
-    if (cfg.provider !== "openai" && !(cfg.provider === "pollinations" && cfg.apiKey)) {
+    // Always the free anonymous image service: it needs no sign-in and no Pollen.
+    {
       let last = "Lyra's free image generator is busy. Please try again in a minute.";
       for (let attempt = 0; attempt < 5; attempt++) {
         const seed = Math.floor(Math.random() * 1e9);
@@ -1485,7 +1536,8 @@
           waiting = true;
           send({ type: "tool_start", name: "queue", label: cfg.apiKey ? "The model is busy, retrying" : "Lyra Free is busy, waiting for a free slot", detail: `retrying in about ${sec}s` });
         };
-        for await (const chunk of llmStream(messages, { signal: upstream.signal, onWait, cfg })) {
+        const onFallback = () => (asst.meta.model = `Lyra Free (${preset.label} unavailable)`);
+        for await (const chunk of llmStream(messages, { signal: upstream.signal, onWait, onFallback, cfg })) {
           if (waiting) {
             waiting = false;
             send({ type: "tool_end", name: "queue", label: "Got a free slot" });
@@ -1691,6 +1743,8 @@
       requestReset,
       checkReset: async (e, c) => (await checkReset(e, c), true),
       resetPassword,
+      resendVerify,
+      verifyEmail,
       async changePassword(oldPw, newPw) {
         const a = currentAccount();
         if (!a) fail("Sign in first.");

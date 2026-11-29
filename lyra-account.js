@@ -51,6 +51,7 @@
 .la-check{width:64px;height:64px;margin:4px auto 12px;display:block}
 .la-check circle{stroke:hsl(var(--primary));stroke-dasharray:190;stroke-dashoffset:190;animation:la-draw .7s ease forwards}
 .la-check path{stroke:hsl(var(--primary));stroke-dasharray:50;stroke-dashoffset:50;animation:la-draw .45s .55s ease forwards}
+.la-confetti{position:fixed;inset:0;width:100vw;height:100vh;z-index:220;pointer-events:none}
 .la-toast{position:fixed;left:50%;bottom:24px;z-index:210;transform:translateX(-50%);padding:11px 16px;border-radius:14px;font-size:14px;background:hsl(var(--foreground));color:hsl(var(--background));box-shadow:0 18px 40px -12px rgba(0,0,0,.5);animation:la-toast 4.2s cubic-bezier(.16,1,.3,1) both;max-width:min(92vw,460px);text-align:center}
 .ls-lock{display:inline-block;margin-left:8px;padding:1px 7px;border-radius:999px;font-size:10.5px;font-weight:600;vertical-align:2px;background:hsl(var(--primary)/.14);color:hsl(var(--primary))}
 .la-rows .la-row{display:flex;align-items:center;justify-content:space-between;gap:18px;padding:14px 0;border-bottom:1px solid hsl(var(--border)/.6)}
@@ -269,13 +270,167 @@
   }
   addEventListener("lyra:forgot", (e) => forgot(e.detail?.email));
 
+  // ------------------------------------------------------------ confetti
+  function confetti(n = 120) {
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const c = document.createElement("canvas");
+    c.className = "la-confetti";
+    const dpr = Math.min(2, devicePixelRatio || 1);
+    c.width = innerWidth * dpr;
+    c.height = innerHeight * dpr;
+    document.body.appendChild(c);
+    const g = c.getContext("2d");
+    g.scale(dpr, dpr);
+    const hue = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--primary")) || 260;
+    const ps = Array.from({ length: n }, () => ({
+      x: innerWidth / 2 + (Math.random() - 0.5) * 120,
+      y: innerHeight * 0.42,
+      vx: (Math.random() - 0.5) * 13,
+      vy: -Math.random() * 13 - 4,
+      r: Math.random() * 6 + 3,
+      a: Math.random() * 6.28,
+      va: (Math.random() - 0.5) * 0.3,
+      h: hue + (Math.random() - 0.5) * 140,
+    }));
+    const t0 = performance.now();
+    (function frame(t) {
+      const k = (t - t0) / 2200;
+      g.clearRect(0, 0, innerWidth, innerHeight);
+      for (const p of ps) {
+        p.vy += 0.32;
+        p.vx *= 0.99;
+        p.x += p.vx;
+        p.y += p.vy;
+        p.a += p.va;
+        g.save();
+        g.globalAlpha = Math.max(0, 1 - k);
+        g.translate(p.x, p.y);
+        g.rotate(p.a);
+        g.fillStyle = `hsl(${p.h} 85% 62%)`;
+        g.fillRect(-p.r / 2, -p.r / 4, p.r, p.r / 2);
+        g.restore();
+      }
+      if (k < 1) requestAnimationFrame(frame);
+      else c.remove();
+    })(t0);
+  }
+
+  // Shared 6-digit code boxes. Calls onDone(code) when all 6 are filled.
+  function codeBoxes(f, onDone) {
+    const boxes = [...f.querySelectorAll(".la-code input")];
+    const read = () => boxes.map((b) => b.value).join("");
+    boxes.forEach((b, i) => {
+      b.addEventListener("input", () => {
+        b.value = b.value.replace(/\D/g, "").slice(-1);
+        b.classList.toggle("on", !!b.value);
+        if (b.value && boxes[i + 1]) boxes[i + 1].focus();
+        if (read().length === 6) onDone();
+      });
+      b.addEventListener("keydown", (e) => {
+        if (e.key === "Backspace" && !b.value && boxes[i - 1]) boxes[i - 1].focus();
+      });
+      b.addEventListener("paste", (e) => {
+        const d = (e.clipboardData.getData("text") || "").replace(/\D/g, "").slice(0, 6);
+        if (!d) return;
+        e.preventDefault();
+        d.split("").forEach((c, j) => boxes[j] && ((boxes[j].value = c), boxes[j].classList.add("on")));
+        (boxes[d.length] || boxes[5]).focus();
+        if (d.length === 6) onDone();
+      });
+    });
+    setTimeout(() => boxes[0].focus(), 60);
+    return {
+      read,
+      clear() {
+        boxes.forEach((b) => ((b.value = ""), b.classList.remove("on")));
+        boxes[0].focus();
+      },
+    };
+  }
+  const CODE_HTML = (id) =>
+    `<div class="la-code">${Array.from({ length: 6 }, (_, i) => `<input class="la-in" inputmode="numeric" maxlength="1" autocomplete="${i ? "off" : "one-time-code"}" aria-label="Digit ${i + 1}" data-testid="input-${id}-${i}">`).join("")}</div>`;
+
+  // ------------------------------------------------------------ confirm email on sign-up
+  async function mailVerify(who) {
+    if (!who.code || !emailReady()) return false;
+    try {
+      await sendEmail({
+        to_email: who.email,
+        to_name: who.first_name || who.name,
+        subject: `Your Lyra confirmation code: ${who.code}`,
+        code: who.code,
+        message: `Welcome to Lyra. To finish creating your account, enter this code: ${who.code}\n\nIt expires in 15 minutes. If you didn't sign up for Lyra, you can ignore this email.`,
+      });
+      return true;
+    } catch (err) {
+      console.warn("Lyra email failed", err);
+      return false;
+    }
+  }
+  let verifyOpen = false;
+  async function verify(who) {
+    if (verifyOpen) return;
+    verifyOpen = true;
+    const m = modal("", { onClose: () => (verifyOpen = false) });
+    const first = esc(who.first_name || who.name);
+    m.body.innerHTML = `<div class="la-step" style="text-align:center"><div class="la-ico">${ICONS.mail}</div><div class="la-h">Sending your code…</div></div>`;
+    let sent = await mailVerify(who);
+    const render = () => {
+      const show = !sent && who.code;
+      const note = show
+        ? `<div class="la-note">${emailReady() ? "The email couldn't be sent right now." : "Email sending isn't set up on this site yet, so here is your code:"} <b>${who.code}</b></div>`
+        : "";
+      m.body.innerHTML = `<div class="la-steps"><i class="on"></i><i class="on"></i><i></i></div><div class="la-step"><div class="la-ico">${ICONS.mail}</div><div class="la-h">Confirm it's you, ${first}</div>
+<div class="la-p">${sent ? "We sent a 6-digit code to" : "Enter the 6-digit code for"} <b>${esc(who.email)}</b>. It expires in 15 minutes.</div>${note}
+<form>${CODE_HTML("verify")}<button class="la-btn" type="submit" data-testid="button-verify">Confirm email</button><div class="la-err"></div></form>
+<button class="la-link" type="button" data-resend data-testid="button-verify-resend">Send a new code</button></div>`;
+      const f = m.body.querySelector("form");
+      const cb = codeBoxes(f, () => f.requestSubmit());
+      m.body.querySelector("[data-resend]").onclick = async () => {
+        try {
+          who = { ...who, ...(await A().resendVerify(who.email)) };
+          sent = await mailVerify(who);
+          render();
+          toast(sent ? `New code sent to ${who.email}` : "Here's a new code.");
+        } catch (err) {
+          setErr(f, err.message);
+        }
+      };
+      f.onsubmit = async (e) => {
+        e.preventDefault();
+        const code = cb.read();
+        if (code.length < 6) return setErr(f, "Enter all 6 digits.");
+        const btn = f.querySelector("button");
+        busy(btn, true, "Checking…");
+        try {
+          await A().verifyEmail(who.email, code);
+          try {
+            localStorage.removeItem("lyra.guest");
+          } catch {}
+          m.body.innerHTML = `<div class="la-step" style="text-align:center">${CHECK}<div class="la-h">Welcome to Lyra, ${first}</div><div class="la-p">Your email is confirmed and your account is ready.</div></div>`;
+          confetti();
+          setTimeout(() => location.reload(), 1800);
+        } catch (err) {
+          setErr(f, err.message);
+          busy(btn, false, "Confirm email");
+          cb.clear();
+        }
+      };
+    };
+    render();
+  }
+  addEventListener("lyra:verify", (e) => setTimeout(() => verify(e.detail), 50));
+
+  // A free model that hit its limit, or a premium model out of Pollen, answers with Lyra's free AI instead.
+  addEventListener("lyra:fallback", (e) => toast(`That model ${e.detail?.why || "didn't answer"}, so Lyra's free AI answered instead.`));
+
   // ------------------------------------------------------------ Pollinations unlock
   function unlock(modelLabel) {
     const l = L();
     if (!l) return;
     const m = modal(`<div class="la-step"><div class="la-ico">${ICONS.spark}</div><div class="la-h">Unlock ${esc(modelLabel || "more models")}</div>
-<div class="la-p">Claude, Gemini, Grok and GPT-5.4 run on Pollinations. Sign in with your Pollinations account (GitHub login) and Lyra uses your own Pollen for them.</div>
-<ul class="la-list"><li><b>GPT-5.4 and Grok 4.3</b><span>Can use the free Quest Pollen Pollinations gives new accounts.</span></li><li><b>Claude and Gemini</b><span>Paid-only on Pollinations, so they need purchased Pollen.</span></li><li><b>Lyra models and GPT-6 Luna</b><span>Always free, no sign-in.</span></li></ul>
+<div class="la-p">Claude, Gemini, Grok and GPT-5.4 are premium models. Every provider charges for them, so they run on your own Pollinations account and Pollen.</div>
+<ul class="la-list"><li><b>GPT-5.4 and Grok 4.3</b><span>Can use the free Quest Pollen Pollinations gives new accounts.</span></li><li><b>Claude and Gemini</b><span>Paid-only, so they need purchased Pollen.</span></li><li><b>Lyra, GPT-6 Luna, GPT-OSS, Mistral Nemo, Codestral</b><span>Always free, no sign-in.</span></li></ul>
 <button class="la-btn" type="button" data-go data-testid="button-pollinations-connect">Sign in with Pollinations</button>
 <button class="la-btn ghost" type="button" data-later>Keep using the free models</button></div>`);
     m.body.querySelector("[data-go]").onclick = () => {
@@ -377,7 +532,8 @@
     const old = dlg.querySelector(".la-rows");
     if (!out || !A()?.current()) return old && old.remove();
     const l = L();
-    const sig = `${l.pollinationsConnected}|${l.pollinationsAccount}`;
+    const prem = localStorage.getItem("lyra.showPremium") === "true";
+    const sig = `${l.pollinationsConnected}|${l.pollinationsAccount}|${prem}`;
     if (old && old.dataset.sig === sig) return;
     old?.remove();
     let row = out;
@@ -391,19 +547,24 @@
     box.innerHTML =
       r("Password", "Change the password you use to sign in.", '<button class="la-mini" data-a="pw" type="button">Change password</button>') +
       r(
-        "Pollinations models",
+        "Premium models",
         l.pollinationsConnected
-          ? `Connected${l.pollinationsAccount ? ` as ${esc(l.pollinationsAccount)}` : ""}. Claude, Gemini, Grok and GPT-5.4 use your Pollen.`
-          : "Sign in with Pollinations to unlock Claude, Gemini, Grok and GPT-5.4.",
+          ? `Connected to Pollinations${l.pollinationsAccount ? ` as ${esc(l.pollinationsAccount)}` : ""}. Claude, Gemini, Grok and GPT-5.4 use your Pollen. If it runs out, Lyra's free AI answers instead.`
+          : "Claude, Gemini, Grok and GPT-5.4 cost money on every provider, so they're hidden. Show them to use them with your own Pollinations Pollen. All other models stay free with no sign-in.",
         l.pollinationsConnected
           ? '<button class="la-mini" data-a="pdis" type="button">Disconnect</button>'
-          : '<button class="la-mini" data-a="pcon" type="button">Sign in</button>',
+          : `<button class="la-mini" data-a="ptog" type="button" data-testid="button-premium-toggle">${prem ? "Hide from menu" : "Show in menu"}</button>${prem ? ' <button class="la-mini" data-a="pcon" type="button">Sign in</button>' : ""}`,
       ) +
       r("Delete account", "Remove this account and its chats from this browser.", '<button class="la-mini danger" data-a="del" type="button">Delete</button>');
     box.addEventListener("click", (e) => {
       const a = e.target.closest("[data-a]")?.dataset.a;
       if (a === "pw") changePassword();
       if (a === "pcon") unlock("");
+      if (a === "ptog") {
+        localStorage.setItem("lyra.showPremium", prem ? "false" : "true");
+        sessionStorage.setItem("lyra.toast", prem ? "Premium models hidden. Every model in the menu is free." : "Premium models added to the menu.");
+        location.reload();
+      }
       if (a === "pdis") {
         l.disconnectPollinations();
         sessionStorage.removeItem("lyra.unlockDone");
@@ -431,5 +592,5 @@
   if (document.body) start();
   else addEventListener("DOMContentLoaded", start);
 
-  window.__LYRA_ACCOUNT__ = { forgot, unlock, toast, sendEmail, emailReady };
+  window.__LYRA_ACCOUNT__ = { forgot, verify, unlock, toast, confetti, sendEmail, emailReady };
 })();
