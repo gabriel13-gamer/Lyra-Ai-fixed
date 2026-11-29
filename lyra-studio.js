@@ -482,14 +482,13 @@ html[data-ls-motion=extra]:not([data-motion=reduced]) [data-testid=button-send]{
       thinkStart = Date.now();
       const box = document.createElement("span");
       box.className = "ls-think";
-      box.innerHTML = '<span class="ls-dots"><i></i><i></i><i></i></span><span class="sec"></span><span class="hint">Free AI is warming up, this can take up to a minute</span>';
+      box.innerHTML = '<span class="ls-dots"><i></i><i></i><i></i></span><span class="sec"></span>';
       think.parentElement.append(box);
       clearInterval(thinkTimer);
       thinkTimer = setInterval(() => {
         if (!box.isConnected) return clearInterval(thinkTimer);
         const s = Math.round((Date.now() - thinkStart) / 1000);
         box.querySelector(".sec").textContent = s >= 2 ? `${s}s` : "";
-        box.querySelector(".hint").classList.toggle("show", s >= 8);
       }, 500);
     }
   }

@@ -20,7 +20,7 @@
   if (window.__LYRA_LOCAL__) return;
 
   // Make sure visitors always run the newest Lyra: if the published version changed, reload once.
-  const LYRA_VERSION = "6";
+  const LYRA_VERSION = "7";
   if (/^https?:$/.test(location.protocol))
     fetch("./version.json?t=" + Date.now(), { cache: "no-store" })
       .then((r) => (r.ok ? r.json() : null))
@@ -424,7 +424,7 @@
   const FREE_GROUP = "Lyra · free, no sign-in";
   const OPEN_GROUP = "More free models · no sign-in";
   const PRESETS = [
-    { id: "smart", label: "Lyra Smart", desc: "Free · Balanced for everyday questions", group: FREE_GROUP },
+    { id: "smart", label: "Lyra 1", desc: "Lyra's own model · chat, code, images and search · fast", group: FREE_GROUP },
     { id: "fast", label: "Lyra Fast", desc: "Free · Quick, to-the-point answers", group: FREE_GROUP },
     { id: "reason", label: "Lyra Reason", desc: "Free · Thinks step by step on hard problems", group: FREE_GROUP },
     { id: "creative", label: "Lyra Creative", desc: "Free · Writing, stories and brainstorming", group: FREE_GROUP },
@@ -989,8 +989,55 @@
       signal?.addEventListener("abort", () => (clearTimeout(t), reject(new DOMException("Aborted", "AbortError"))), { once: true });
     });
 
+  // Speed: start the main engine, and if it hasn't started answering after a few
+  // seconds, start the next one too. The first to answer wins; the others are cancelled.
+  function hedged(messages, opts, list, delay) {
+    return new Promise((resolve, reject) => {
+      const ctrls = [];
+      let settled = false;
+      let pending = 0;
+      let i = 0;
+      let firstErr = null;
+      let timer = 0;
+      const done = (fn, v) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        fn(v);
+      };
+      opts.signal?.addEventListener("abort", () => (ctrls.forEach((c) => c.abort()), done(reject, new DOMException("Aborted", "AbortError"))), { once: true });
+      const launch = () => {
+        if (i >= list.length) return false;
+        const c = list[i++];
+        const ac = new AbortController();
+        ctrls.push(ac);
+        pending++;
+        llmRequest(messages, { ...opts, signal: ac.signal, onFallback: null, cfg: { ...c, fallback: null, hedge: null } }).then(
+          (r) => {
+            if (settled) return ac.abort();
+            ctrls.forEach((x) => x !== ac && x.abort());
+            done(resolve, r);
+          },
+          (e) => {
+            pending--;
+            if (settled) return;
+            if (e.name !== "AbortError") firstErr ||= e;
+            if (!launch() && pending === 0) done(reject, firstErr || e);
+          },
+        );
+        return true;
+      };
+      launch();
+      const tick = () => {
+        if (!settled && launch()) timer = setTimeout(tick, delay);
+      };
+      timer = setTimeout(tick, delay);
+    });
+  }
+
   async function llmRequest(messages, { stream = false, signal, maxTokens, onWait, onFallback: opts_onFallback, cfg: cfgIn } = {}) {
     const cfg = cfgIn || { ...PROVIDERS.free, provider: "free" };
+    if (cfg.hedge?.length) return hedged(messages, { stream, signal, maxTokens, onWait }, [cfg, ...cfg.hedge], cfg.hedgeDelay || 3500);
     const payload = { model: cfg.model, messages, stream };
     if (maxTokens) payload.max_tokens = maxTokens;
     if (cfg.provider === "free") payload.referrer = "lyra-ai";
@@ -1132,15 +1179,37 @@
   }
 
   // --------------------------------------------------------------- images
-  const IMAGE_RE =
-    /^\s*(please\s+)?(draw|paint|sketch|generate|create|make|render|design|illustrate)\b[^.?!]{0,40}\b(image|picture|photo|drawing|illustration|painting|logo|art|artwork|wallpaper|poster|icon|portrait|render)s?\b/i;
+  const IMG_VERB = "draw|paint|sketch|generate|create|make|render|design|illustrate|show me|give me|produce|imagine|desenha|desenhar|gera|gerar|cria|criar|faz|fazer|faça|mostra|pinta|pintar|crea|genera|dibuja";
+  const IMG_NOUN = "image|images|picture|pictures|pic|pics|photo|photos|drawing|illustration|painting|logo|art|artwork|wallpaper|poster|icon|portrait|render|avatar|sticker|meme|imagem|imagens|foto|fotos|desenho|figura|ilustração|ilustracao|pintura|imagen|dibujo";
+  const IMAGE_RE = new RegExp(`\\b(${IMG_VERB})\\b[^?!\\n]{0,60}?\\b(${IMG_NOUN})\\b|^\\s*(an?\\s+|uma?\\s+)?(${IMG_NOUN})\\s+(of|de|do|da)\\b|\\b(i want|i need|i'd like|quero|queria|preciso de)\\s+(an?|uma?|some)\\s+(${IMG_NOUN})\\b|^\\s*(please\\s+|por favor\\s+)?(draw|paint|sketch|illustrate|desenha|desenhar|pinta|dibuja)\\b`, "i");
+  const IMG_FOLLOW = /^\s*(now\s+|ok\s+|and\s+|agora\s+|e\s+)?(make it|make them|change|another|again|one more|more|try|redo|same but|but|with|without|in the style|as a|faz(e|er)? (outra|mais|ela|ele)|muda|outra|mais|agora|igual mas|com|sem|en estilo|otra)\b/i;
   function cleanImagePrompt(t) {
-    return t
-      .replace(/^\s*(please\s+)?(can you\s+|could you\s+)?/i, "")
-      .replace(/^(draw|paint|sketch|generate|create|make|render|design|illustrate)\s+(me\s+)?(an?\s+|the\s+)?/i, "")
-      .replace(/^(image|picture|photo|drawing|illustration|painting|artwork|render)\s+(of\s+)?/i, "")
-      .trim() || t;
+    return (
+      t
+        .replace(/^\s*(please\s+|por favor\s+|hey lyra,?\s+|lyra,?\s+)?(can you\s+|could you\s+|would you\s+|podes\s+|pode\s+|consegues\s+|você pode\s+)?/i, "")
+        .replace(/^(i want|i need|i'd like|eu quero|quero|queria|preciso de)\s+/i, "")
+        .replace(/^(an?|uma?|some)\s+(?=(image|picture|pic|photo|drawing|illustration|painting|imagem|foto|desenho|figura|ilustração|pintura)s?\b)/i, "")
+        .replace(new RegExp(`^(${IMG_VERB})(-me)?\\s+(me\\s+|for me\\s+|me uma?\\s+)?(an?\\s+|the\\s+|uma?\\s+|o\\s+|a\\s+)?`, "i"), "")
+        .replace(/^(image|images|picture|pictures|pic|photo|photos|drawing|illustration|painting|artwork|render|imagem|imagens|foto|fotos|desenho|figura|ilustração|ilustracao|pintura|imagen|dibujo)\s+(of\s+|de\s+|do\s+|da\s+|showing\s+|with\s+|com\s+)?/i, "")
+        .replace(/[?.!\s]+(please|pls|por favor)?[?.!\s]*$/i, "")
+        .trim() || t
+    );
   }
+  // Is this message asking for an image? Returns the image prompt, or null.
+  function imageIntent(prompt, msgs) {
+    if (!prompt) return null;
+    const question = /^\s*(how|what|why|when|where|which|who|explain|tell me|is|are|does|do i|should|como|porque|por que|o que|qual|quando|onde|explica|cómo|qué)\b/i.test(prompt);
+    if (question && !/\b(generate|draw|paint|gera|gerar|desenha|desenhar|genera)\b/i.test(prompt)) return null;
+    if (IMAGE_RE.test(prompt)) return cleanImagePrompt(prompt);
+    // Short follow-up right after an image ("make it blue", "another one", "agora em anime").
+    const prev = [...msgs].reverse().find((m) => m.role === "assistant" && m.content !== "");
+    const last = prev?.meta?.images?.slice(-1)[0];
+    if (last && prompt.length < 160 && IMG_FOLLOW.test(prompt)) return `${last.prompt}, ${prompt.replace(IMG_FOLLOW, "").trim() || "new variation"}`;
+    return null;
+  }
+  // The model was told to answer image requests with this tag; catch it (or a refusal) in the reply.
+  const IMG_TAG = /\[\[\s*IMAGE\s*:\s*([\s\S]+?)\]\]/i;
+  const IMG_REFUSAL = /\b(i can(no|'|’)t|i am unable to|i'm unable to|i cannot|não (consigo|posso)|no puedo)\b[^.\n]{0,60}\b(generate|create|draw|make|produce|gerar|criar|desenhar|fazer|generar)\b[^.\n]{0,40}\b(image|picture|photo|imagem|imagens|foto|imagen)/i;
   function aspectFor(t) {
     if (/\b(16:9|wide|landscape|wallpaper|banner|panorama)\b/i.test(t)) return ["16:9", 1344, 768];
     if (/\b(9:16|portrait|vertical|phone wallpaper|story|poster)\b/i.test(t)) return ["9:16", 768, 1344];
@@ -1238,7 +1307,9 @@
     const st = S.settings || {};
     const p = conv.project_id ? projById(conv.project_id) : null;
     const parts = [
-      "You are Lyra, a warm, sharp and genuinely helpful AI assistant. You explain clearly, think carefully, and admit uncertainty instead of guessing.",
+      "You are Lyra 1, the AI model of Lyra AI, created by Gabriel Gonçalves. Your name is Lyra. You are warm, sharp, fast and genuinely helpful. You explain clearly, think carefully, and admit uncertainty instead of guessing.",
+      "You can chat, write and debug code in any language, search the web, and generate images. When the user asks you to create, draw, design or generate any image, picture, photo, logo or art, reply with exactly one line and nothing else: [[IMAGE: a detailed English description of the image]]. Lyra then draws it. Never say you can't generate images, and never just write a prompt for another tool.",
+      "If asked which model you are, say you are Lyra 1, Lyra AI's model, which runs on open-source AI models. Never claim to be ChatGPT, GPT, Claude, Gemini or Mistral.",
       "Format answers in Markdown. Use headings and lists only when they help. Use fenced code blocks with a language tag for code. Write math with \\( ... \\) inline and \\[ ... \\] for display.",
       "You cannot browse the live web unless search results are provided below, and you cannot see images the user attaches (only their filenames).",
     ];
@@ -1458,6 +1529,11 @@
         return finish();
       }
       const prompt = (md === "continue" ? "" : lastUser?.content || "").trim();
+      if (!preset.model && cfg.provider === "free") {
+        const engine = (m) => ({ ...PROVIDERS.llm7, provider: "llm7", model: m });
+        const codey = preset.id === "code" || /```|\b(code|function|bug|error|debug|python|javascript|typescript|java|c\+\+|html|css|sql|react|regex|api|script|código|programa)\b/i.test(lastUser?.content || "");
+        cfg = { ...cfg, hedge: codey ? [engine("codestral-latest"), engine("gpt-oss:20b")] : [engine("gpt-oss:20b"), engine("mistral-Nemo-Instruct-2407")], hedgeDelay: preset.id === "fast" ? 2500 : 3500 };
+      }
       const tool = md === "continue" ? null : userMsg?.meta?.force_tool || lastUser?.meta?.force_tool || null;
       const st = S.settings || {};
 
@@ -1479,29 +1555,33 @@
       }
 
       // Image generation.
-      const wantsImage = tool === "generate_image" || (!tool && st.toolImage !== false && IMAGE_RE.test(prompt));
-      if (wantsImage && prompt) {
-        const p = cleanImagePrompt(prompt);
-        const [ratio, w, h] = aspectFor(prompt);
+      const imgPrompt = tool === "generate_image" ? cleanImagePrompt(prompt) : !tool && st.toolImage !== false ? imageIntent(prompt, msgs) : null;
+      async function runImage(p) {
+        const [ratio, w, h] = aspectFor(prompt + " " + p);
         send({ type: "image_pending", prompt: p, aspect_ratio: ratio });
         try {
           const url = await generateImage(p, w, h, upstream.signal);
           const image = { id: uid("img"), url, prompt: p, aspect_ratio: ratio };
           asst.meta.images = [...(asst.meta.images || []), image];
           send({ type: "image", image });
-          const line = `Here's your image: **${p}**. Want me to try a different style, mood or framing?`;
+          const pt = /[ãõçâêô]|\b(uma?|gera|gerar|cria|criar|faz|faça|desenha|imagem|foto|agora|estilo|quero)\b/i.test(prompt);
+          const line = pt
+            ? `Aqui está a tua imagem: **${p}**. Queres que experimente outro estilo, ambiente ou enquadramento?`
+            : `Here's your image: **${p}**. Want me to try a different style, mood or framing?`;
           asst.content = line;
           send({ type: "text", text: line });
         } catch (e) {
-          if (e.name === "AbortError") return;
+          if (e.name === "AbortError") return false;
           asst.meta.error = e.message;
           send({ type: "error", message: e.message });
         }
         await finalize(conv, msgs, md, prompt);
         send({ type: "done" });
         save();
-        return finish();
+        finish();
+        return true;
       }
+      if (imgPrompt && prompt) return void (await runImage(imgPrompt));
 
       // Web search (Wikipedia, free and CORS-friendly).
       let sources = null;
@@ -1532,15 +1612,16 @@
 
       try {
         let waiting = false;
+        let holding = true;
         const onWait = (sec) => {
           waiting = true;
-          send({ type: "tool_start", name: "queue", label: cfg.apiKey ? "The model is busy, retrying" : "Lyra Free is busy, waiting for a free slot", detail: `retrying in about ${sec}s` });
+          send({ type: "tool_start", name: "queue", label: cfg.apiKey ? "The model is busy, retrying" : "Lyra is busy, retrying", detail: `retrying in about ${sec}s` });
         };
         const onFallback = () => (asst.meta.model = `Lyra Free (${preset.label} unavailable)`);
         for await (const chunk of llmStream(messages, { signal: upstream.signal, onWait, onFallback, cfg })) {
           if (waiting) {
             waiting = false;
-            send({ type: "tool_end", name: "queue", label: "Got a free slot" });
+            send({ type: "tool_end", name: "queue", label: "Back on track" });
           }
           if (chunk.thinking) {
             asst.meta.thinking = (asst.meta.thinking || "") + chunk.thinking;
@@ -1548,7 +1629,13 @@
           }
           if (chunk.text) {
             asst.content += chunk.text;
-            send({ type: "text", text: chunk.text });
+            // Hold back the start of the reply until we know it isn't an image tag.
+            if (holding) {
+              const head = asst.content.trimStart();
+              if (head.length < 8 ? "[[IMAGE:".startsWith(head.toUpperCase()) || head === "" : /^\[\[\s*IMAGE/i.test(head)) continue;
+              holding = false;
+              send({ type: "text", text: asst.content });
+            } else send({ type: "text", text: chunk.text });
             save();
           }
           if (chunk.finish === "length") {
@@ -1556,6 +1643,16 @@
             send({ type: "truncated" });
           }
         }
+        // The model asked for an image (or wrongly said it can't make one): make it.
+        const tag = asst.content.match(IMG_TAG);
+        if (tag || (st.toolImage !== false && IMG_REFUSAL.test(asst.content))) {
+          const p = tag ? tag[1].trim() : cleanImagePrompt(prompt);
+          asst.content = "";
+          asst.meta.thinking = undefined;
+          send({ type: "replace", text: "" });
+          return void (await runImage(p));
+        }
+        if (holding && asst.content) send({ type: "text", text: asst.content });
         if (!asst.content.trim() && !asst.meta.thinking) {
           asst.meta.error = "Lyra got an empty answer. Please try again.";
           send({ type: "error", message: asst.meta.error });
