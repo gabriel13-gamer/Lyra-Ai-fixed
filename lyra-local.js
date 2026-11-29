@@ -1012,7 +1012,12 @@
         const ac = new AbortController();
         ctrls.push(ac);
         pending++;
-        llmRequest(messages, { ...opts, signal: ac.signal, onFallback: null, cfg: { ...c, fallback: null, hedge: null } }).then(
+        const first = i === 1;
+        const onWait = (sec) => {
+          if (!settled && pending < 2) launch();
+          if (i >= list.length) opts.onWait?.(sec);
+        };
+        llmRequest(messages, { ...opts, onWait, signal: ac.signal, onFallback: null, cfg: { ...c, fallback: null, hedge: null, noRetry: !first } }).then(
           (r) => {
             if (settled) return ac.abort();
             ctrls.forEach((x) => x !== ac && x.abort());
@@ -1088,7 +1093,7 @@
         } catch {}
         lastErr = new Error(friendlyError(res.status, detail));
         lastErr.status = res.status;
-        if (cfg.fallback) break;
+        if (cfg.fallback || cfg.noRetry) break;
         if (res.status !== 429 && res.status < 500) break;
         const wait = waitFor(detail) || 4 * (attempt + 1);
         onWait?.(wait);
@@ -1225,9 +1230,15 @@
 
   async function generateImage(prompt, w, h, signal, onWait) {
     // Always the free anonymous image service: it needs no sign-in and no Pollen.
+    // It allows one image every 45 seconds per visitor, so wait out the gap first.
     {
+      const gap = 46000 - (Date.now() - (LS.get("lyra.lastImage", 0) || 0));
+      if (gap > 0) {
+        onWait?.(Math.ceil(gap / 1000));
+        await sleep(gap, signal);
+      }
       let last = "Lyra's free image generator is busy. Please try again in a minute.";
-      for (let attempt = 0; attempt < 5; attempt++) {
+      for (let attempt = 0; attempt < 6; attempt++) {
         const seed = Math.floor(Math.random() * 1e9);
         const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=${w}&height=${h}&seed=${seed}&nologo=true&referrer=lyra-ai`;
         let r;
@@ -1240,14 +1251,18 @@
         }
         if (r.ok) {
           const blob = await r.blob();
-          if (blob.type.startsWith("image/")) return downscaleImage(blob, 1600);
+          if (blob.type.startsWith("image/")) {
+            LS.set("lyra.lastImage", Date.now());
+            return downscaleImage(blob, 1600);
+          }
         } else {
           const t = await r.text().catch(() => "");
-          if (r.status < 500 && r.status !== 429) {
+          const limited = r.status === 429 || /FREE_LIMIT|limit reached/i.test(t);
+          if (r.status < 500 && !limited) {
             last = friendlyError(r.status, t);
             break;
           }
-          const wait = waitFor(t) || 6 + attempt * 4;
+          const wait = Math.min(50, (waitFor(t) || 6 + attempt * 4) + 1);
           onWait?.(wait);
           await sleep(wait * 1000, signal);
         }
@@ -1560,7 +1575,12 @@
         const [ratio, w, h] = aspectFor(prompt + " " + p);
         send({ type: "image_pending", prompt: p, aspect_ratio: ratio });
         try {
-          const url = await generateImage(p, w, h, upstream.signal);
+          let waited = false;
+          const url = await generateImage(p, w, h, upstream.signal, (sec) => {
+            waited = true;
+            send({ type: "tool_start", name: "image_wait", label: "Getting your image ready", detail: `the free image studio makes one image every 45 seconds, starting in about ${sec}s` });
+          });
+          if (waited) send({ type: "tool_end", name: "image_wait", label: "Image ready" });
           const image = { id: uid("img"), url, prompt: p, aspect_ratio: ratio };
           asst.meta.images = [...(asst.meta.images || []), image];
           send({ type: "image", image });
@@ -1614,6 +1634,7 @@
         let waiting = false;
         let holding = true;
         const onWait = (sec) => {
+          if (waiting) return;
           waiting = true;
           send({ type: "tool_start", name: "queue", label: cfg.apiKey ? "The model is busy, retrying" : "Lyra is busy, retrying", detail: `retrying in about ${sec}s` });
         };
