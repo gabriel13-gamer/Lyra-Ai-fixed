@@ -943,7 +943,9 @@
       ...p,
       ...c,
       provider: c.provider || "custom",
-      fallback: p.noKey ? { ...PROVIDERS.free, provider: "free" } : null,
+      // If the shared key is rate-limited, out of budget or down, Lyra keeps
+      // answering on the free engines instead of failing the request.
+      fallback: { ...PROVIDERS.free, provider: "free" },
       builtin: true,
     };
   }
@@ -1020,7 +1022,15 @@
     const b = builtinAI();
     if (b) {
       const alts = (b.fallbackModels || []).filter((m) => m && m !== b.model).map((m) => ({ ...b, model: m, hedge: null, fallback: null }));
-      return { ...b, hedge: alts.length ? alts : null, hedgeDelay: 1400 };
+      const side = [
+        { ...PROVIDERS.llm7, provider: "llm7", model: codey ? "codestral-latest" : "gpt-oss:20b", hedge: null, fallback: null },
+        { ...PROVIDERS.free, provider: "free", hedge: null, fallback: null },
+      ];
+      // The shared key has a small per-minute allowance, so it quiets down after
+      // busy stretches. Wait it out on the free engines instead of showing an error.
+      const cooling = Date.now() < (LS.get("lyra.groqCool", 0) || 0);
+      if (cooling) return { ...side[0], hedge: [side[1], b, ...alts], hedgeDelay: 2500 };
+      return { ...b, hedge: [...alts, ...side], hedgeDelay: 3000 };
     }
     const engine = (m) => ({ ...PROVIDERS.llm7, provider: "llm7", model: m });
     const free = { ...PROVIDERS.free, provider: "free" };
@@ -1140,6 +1150,7 @@
         if (freeLimit && cfg.provider === "free") LS.set("lyra.freeCool", Date.now() + (waitFor(detail) || 45) * 1000);
         lastErr = new Error(freeLimit ? "Lyra's free engines are at their limit for a moment. Please try again in a few seconds." : friendlyError(res.status, detail));
         lastErr.status = freeLimit ? 429 : res.status;
+        if (cfg.builtin && (res.status === 429 || res.status >= 500)) LS.set("lyra.groqCool", Date.now() + 60000);
         if (cfg.fallback || cfg.noRetry) break;
         if (!freeLimit && res.status !== 429 && res.status < 500) break;
         const wait = Math.min(50, waitFor(detail) || 4 * (attempt + 1));
@@ -1398,7 +1409,8 @@
     if (preset.id === "creative") parts.push("Be imaginative, vivid and original. Offer bold ideas and polished prose.");
     if (preset.id === "code")
       parts.push(
-        "You are an expert software engineer. Give correct, idiomatic, production-quality code in fenced blocks with the language tag. Explain the key decisions briefly, point out bugs and edge cases, and prefer complete runnable examples.",
+        "You are an expert software engineer. Give correct, idiomatic, production-quality code in fenced blocks with the language tag. Explain the key decisions briefly, point out bugs and edge cases, and prefer complete runnable examples. " +
+          "Rules: write the whole file or function, never placeholders like '...rest of code' unless the user asked for a snippet; keep imports and closing tags; match the language and versions the user is using; re-read the code before answering and fix syntax or logic mistakes you find; if a request is ambiguous, state the assumption you chose in one line and continue.",
       );
     if (preset.id === "tutor" && tool !== "study")
       parts.push("Act as a patient tutor. Explain step by step with simple examples, check understanding with a short question, and give hints before full solutions.");
@@ -1433,7 +1445,7 @@
     return parts.join("\n\n");
   }
 
-  function historyFor(msgs) {
+  function historyFor(msgs, budget = 90000) {
     const out = [];
     let total = 0;
     for (let i = msgs.length - 1; i >= 0 && out.length < 40; i--) {
@@ -1451,7 +1463,7 @@
         content += `\n\n[You generated ${m.meta.images.length} image(s): ${m.meta.images.map((x) => x.prompt).join("; ")}]`;
       if (!content.trim()) continue;
       total += content.length;
-      if (total > 90000 && out.length) break;
+      if (total > budget && out.length) break;
       out.unshift({ role: m.role, content });
     }
     return out;
@@ -1601,7 +1613,7 @@
         return finish();
       }
       const prompt = (md === "continue" ? "" : lastUser?.content || "").trim();
-      if (!preset.model && cfg.provider === "free") {
+      if (!preset.model && (cfg.provider === "free" || cfg.builtin)) {
         const codey = preset.id === "code" || /```|\b(code|function|bug|error|debug|python|javascript|typescript|java|c\+\+|html|css|sql|react|regex|api|script|código|programa)\b/i.test(lastUser?.content || "");
         cfg = fastCfg(codey);
       }
@@ -1683,7 +1695,9 @@
 
       const messages = [
         { role: "system", content: systemPrompt({ conv, preset, tool, clock: b.clock, sources }) },
-        ...historyFor(md === "continue" ? msgs : msgs.filter((m) => m !== asst)),
+        // A shared key has a per-minute token allowance, so long chats send only
+        // the recent part; a personal key can afford the whole thread.
+        ...historyFor(md === "continue" ? msgs : msgs.filter((m) => m !== asst), cfg && cfg.builtin ? 20000 : 90000),
       ];
       if (md === "continue") messages.push({ role: "user", content: "Continue exactly where you stopped. Do not repeat anything." });
 
@@ -1752,8 +1766,8 @@
         if (asst?.content) asst.content = asst.content.replace(/\n+\s*-{3,}\s*\n+[^\n]*(Pollinations|🌸)[\s\S]*$/i, "").trimEnd();
         if (c.title === "New chat" && mdx !== "continue" && firstPrompt) {
           let title = "";
-          if (!cfg?.apiKey) title = quickTitle(firstPrompt);
-          else try {
+          if (!cfg?.apiKey || cfg.builtin) title = quickTitle(firstPrompt);
+          if (!title && cfg?.apiKey) try {
             title = await Promise.race([
               llmText(
                 [
