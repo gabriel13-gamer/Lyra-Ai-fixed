@@ -26,7 +26,7 @@
     color:hsl(var(--primary));background:hsl(var(--primary)/.12);transition:transform .15s,background .2s}
   .ll-btn:hover{background:hsl(var(--primary)/.22);transform:translateY(-1px)}
   .ll-btn svg{width:16px;height:16px}
-  .ll-wrap{position:fixed;inset:0;z-index:9998;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:22px;
+  .ll-wrap{position:fixed;inset:0;z-index:9998;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;overflow:auto;
     background:radial-gradient(1200px 700px at 50% 40%,hsl(var(--primary)/.18),transparent 60%),hsl(var(--background)/.96);
     backdrop-filter:blur(18px);color:hsl(var(--foreground));animation:llIn .35s ease;padding:24px}
   @keyframes llIn{from{opacity:0;transform:scale(1.02)}to{opacity:1;transform:none}}
@@ -39,9 +39,58 @@
   .ll-wrap[data-st=speaking] .ll-orb{filter:brightness(1.1)}
   @keyframes llSpin{to{--a:360deg;rotate:360deg}}
   @keyframes llRing{0%{opacity:.8;transform:scale(.92)}100%{opacity:0;transform:scale(1.35)}}
-  .ll-status{font-size:15px;font-weight:600;letter-spacing:.02em;opacity:.85;min-height:22px}
-  .ll-say{max-width:640px;text-align:center;font-size:18px;line-height:1.5;min-height:56px;opacity:.95}
-  .ll-you{max-width:640px;text-align:center;font-size:14px;opacity:.6;min-height:20px}
+  /* --- live stage: orbiting particles, ripple rings, audio-reactive waveform --- */
+  .ll-stage{position:relative;display:grid;place-items:center;width:min(268px,62vw);aspect-ratio:1;margin:6px 0;flex:none}
+  /* The orb breathes up to ~1.2x, so leave room inside the stage for that. */
+  .ll-stage .ll-orb{width:78%}
+  .ll-ring{position:absolute;inset:0;border-radius:50%;border:2px solid hsl(var(--primary)/.5);opacity:0;pointer-events:none}
+  .ll-wrap[data-st=listening] .ll-ring{animation:llRipple 2.8s cubic-bezier(.22,.61,.36,1) infinite}
+  .ll-wrap[data-st=listening] .ll-ring:nth-child(2){animation-delay:.9s}
+  .ll-wrap[data-st=listening] .ll-ring:nth-child(3){animation-delay:1.8s}
+  .ll-wrap[data-st=thinking] .ll-ring{animation:llRipple 1.6s ease-out infinite;border-color:hsl(var(--primary)/.65)}
+  .ll-wrap[data-st=speaking] .ll-ring{animation:llRipple 1.2s ease-out infinite;border-color:#22d3ee80}
+  @keyframes llRipple{0%{opacity:.75;transform:scale(.86)}70%{opacity:.12}100%{opacity:0;transform:scale(1.42)}}
+  .ll-p{position:absolute;top:50%;left:50%;width:6px;height:6px;margin:-3px;border-radius:50%;
+    background:radial-gradient(circle,#fff,hsl(var(--primary)));box-shadow:0 0 10px hsl(var(--primary)/.9);
+    opacity:.85;transform:rotate(calc(var(--i)*45deg)) translateY(calc(var(--orb-r,118px)*-1));
+    animation:llOrbit 9s linear infinite;animation-delay:calc(var(--i)*-.42s)}
+  .ll-p:nth-child(2n){width:4px;height:4px;opacity:.6;animation-duration:13s}
+  .ll-wrap[data-st=thinking] .ll-p{animation-duration:2.6s}
+  .ll-wrap[data-st=listening] .ll-p{animation-duration:5s}
+  @keyframes llOrbit{from{rotate:0deg}to{rotate:360deg}}
+  .ll-orb{animation:llSpin 8s linear infinite,llHue 14s ease-in-out infinite}
+  @keyframes llHue{0%,100%{filter:hue-rotate(0deg) saturate(1.05)}50%{filter:hue-rotate(28deg) saturate(1.25)}}
+  .ll-wrap[data-st=speaking] .ll-orb{animation:llSpin 6s linear infinite,llHue 6s ease-in-out infinite}
+  .ll-glow{position:absolute;inset:-18%;border-radius:50%;pointer-events:none;
+    background:radial-gradient(circle,hsl(var(--primary)/.35),transparent 62%);filter:blur(18px);
+    transform:scale(calc(.9 + var(--lvl,0)*.28));transition:transform .12s linear}
+  .ll-wave{display:flex;align-items:center;justify-content:center;gap:4px;height:34px;margin-top:-6px}
+  .ll-wave i{display:block;width:4px;height:100%;border-radius:99px;background:linear-gradient(hsl(var(--primary)),#22d3ee);
+    transform-origin:center;transform:scaleY(calc(.12 + var(--lvl,0)*.9));opacity:.5;transition:opacity .3s}
+  .ll-wave i:nth-child(3n){opacity:.85}
+  .ll-wrap[data-st=speaking] .ll-wave i{opacity:.95;animation:llBar 1.1s ease-in-out infinite;animation-delay:calc(var(--i)*-70ms)}
+  .ll-wrap[data-st=listening] .ll-wave i{opacity:.75}
+  .ll-wrap[data-st=thinking] .ll-wave i{animation:llBreathe 1.2s ease-in-out infinite;animation-delay:calc(var(--i)*-60ms)}
+  @keyframes llBar{0%,100%{transform:scaleY(calc(.18 + var(--lvl,0)*.55))}50%{transform:scaleY(calc(.35 + var(--lvl,0)*1.1))}}
+  @keyframes llBreathe{0%,100%{transform:scaleY(.18)}50%{transform:scaleY(.62)}}
+  .ll-status{font-size:15px;font-weight:600;letter-spacing:.02em;opacity:.85;min-height:22px;
+    background:linear-gradient(90deg,hsl(var(--foreground)/.65),hsl(var(--primary)),hsl(var(--foreground)/.65));
+    background-size:220% 100%;-webkit-background-clip:text;background-clip:text;color:transparent;
+    animation:llShimmer 3.4s linear infinite}
+  @keyframes llShimmer{from{background-position:180% 0}to{background-position:-80% 0}}
+  .ll-say{max-width:640px;text-align:center;font-size:18px;line-height:1.5;min-height:56px;opacity:.95;
+    transition:opacity .2s,transform .25s}
+  .ll-say.fresh{animation:llSpeakIn .3s ease both}
+  @keyframes llSpeakIn{from{opacity:.35;transform:translateY(4px) scale(.995)}to{opacity:.95;transform:none}}
+  .ll-you{max-width:640px;text-align:center;font-size:14px;opacity:.6;min-height:20px;transition:opacity .25s}
+  .ll-dots{display:inline-flex;gap:5px;margin-left:8px;vertical-align:middle}
+  .ll-dots i{width:5px;height:5px;border-radius:50%;background:hsl(var(--primary));animation:llDot 1.2s ease-in-out infinite}
+  .ll-dots i:nth-child(2){animation-delay:.15s}
+  .ll-dots i:nth-child(3){animation-delay:.3s}
+  @keyframes llDot{0%,80%,100%{opacity:.25;transform:translateY(0)}40%{opacity:1;transform:translateY(-3px)}}
+  @media (prefers-reduced-motion: reduce){
+    .ll-p,.ll-ring,.ll-wave i,.ll-status,.ll-orb{animation:none!important}
+  }
   .ll-bar{display:flex;gap:10px;flex-wrap:wrap;justify-content:center}
   .ll-bar button{height:46px;min-width:46px;border-radius:999px;padding:0 16px;font-weight:600;font-size:14px;
     background:hsl(var(--secondary,var(--muted)));border:1px solid hsl(var(--border));transition:transform .15s}
@@ -218,7 +267,13 @@
     w.setAttribute("data-testid", "live-voice");
     w.innerHTML = `
       <div class="ll-status"></div>
-      <div class="ll-orb"></div>
+      <div class="ll-stage">
+        <div class="ll-glow"></div>
+        <span class="ll-ring"></span><span class="ll-ring"></span><span class="ll-ring"></span>
+        <div class="ll-orb"></div>
+        ${[0,1,2,3,4,5,6,7].map((i) => `<span class="ll-p" style="--i:${i}"></span>`).join("")}
+      </div>
+      <div class="ll-wave">${Array.from({ length: 21 }, (_, i) => `<i style="--i:${i}"></i>`).join("")}</div>
       <div class="ll-say"></div>
       <div class="ll-you"></div>
       <div class="ll-bar">
@@ -240,9 +295,17 @@
       <div class="ll-note">${T("Talk any time. If you speak while Lyra is talking, she stops and listens.", "Fala quando quiseres. Se falares enquanto a Lyra fala, ela para e ouve-te.")}</div>`;
     document.body.appendChild(w);
     const el = {
-      st: $(".ll-status", w), orb: $(".ll-orb", w), say: $(".ll-say", w), you: $(".ll-you", w),
+      st: $(".ll-status", w), orb: $(".ll-orb", w), stage: $(".ll-stage", w), glow: $(".ll-glow", w), wave: $(".ll-wave", w),
+      say: $(".ll-say", w), you: $(".ll-you", w),
       lang: $(".ll-lang", w), voice: $(".ll-voice", w), rate: $(".ll-rate", w), pitch: $(".ll-pitch", w), panel: $(".ll-panel", w), mic: $(".ll-mic", w),
     };
+    // Orbiting particles ride just outside the orb, whatever its size on screen.
+    const fitOrbit = () => {
+      const r = Math.max(60, Math.round(el.orb.offsetWidth / 2 + 10));
+      el.stage.style.setProperty("--orb-r", r + "px");
+    };
+    fitOrbit();
+    addEventListener("resize", fitOrbit);
     let lang = store.get("lang", /^pt-BR/i.test(navigator.language) ? "pt-BR" : /^pt/i.test(navigator.language) ? "pt-PT" : navigator.language || "en-US");
     if (![...el.lang.options].some((o) => o.value === lang)) lang = "en-US";
     el.lang.value = lang;
@@ -262,7 +325,14 @@
     const setState = (s) => {
       state = s;
       w.dataset.st = s;
-      el.st.textContent = { listening: T("Listening…", "A ouvir…"), thinking: T("Thinking…", "A pensar…"), speaking: T("Lyra is speaking · talk to interrupt", "A Lyra está a falar · fala para interromper"), idle: T("Microphone off", "Microfone desligado") }[s] || "";
+      const label = { listening: T("Listening…", "A ouvir…"), thinking: T("Thinking…", "A pensar…"), speaking: T("Lyra is speaking · talk to interrupt", "A Lyra está a falar · fala para interromper"), idle: T("Microphone off", "Microfone desligado") }[s] || "";
+      el.st.textContent = label;
+      if (s === "thinking") {
+        const dots = document.createElement("span");
+        dots.className = "ll-dots";
+        dots.innerHTML = "<i></i><i></i><i></i>";
+        el.st.appendChild(dots);
+      }
     };
 
     // Orb reacts to the microphone level.
@@ -275,13 +345,18 @@
       an.fftSize = 512;
       audioCtx.createMediaStreamSource(st).connect(an);
       const buf = new Uint8Array(an.fftSize);
+      let smooth = 0;
       const loop = () => {
         an.getByteTimeDomainData(buf);
         let sum = 0;
         for (const v of buf) sum += (v - 128) ** 2;
-        const lvl = Math.min(1, Math.sqrt(sum / buf.length) / 30);
-        const pulse = state === "speaking" ? 0.06 * Math.sin(Date.now() / 120) + 0.04 : 0;
-        el.orb.style.setProperty("--s", (1 + (muted ? 0 : lvl * 0.25) + pulse).toFixed(3));
+        const raw = Math.min(1, Math.sqrt(sum / buf.length) / 26);
+        // Ease the level so the orb and waveform breathe instead of twitching.
+        smooth = smooth * 0.82 + raw * 0.18;
+        const lvl = muted ? 0 : smooth;
+        const pulse = state === "speaking" ? 0.05 * Math.sin(Date.now() / 110) + 0.03 : 0;
+        el.orb.style.setProperty("--s", Math.min(1.2, 1 + lvl * 0.22 + pulse).toFixed(3));
+        w.style.setProperty("--lvl", lvl.toFixed(3));
         raf = requestAnimationFrame(loop);
       };
       loop();
@@ -332,12 +407,20 @@
       queue.push(text);
       if (!synth.speaking && !speakingText) speakNext();
     };
+    // Soft fade whenever the caption changes, so words land instead of snapping.
+    const setSay = (t) => {
+      if (el.say.textContent === t) return;
+      el.say.textContent = t;
+      el.say.classList.remove("fresh");
+      void el.say.offsetWidth;
+      el.say.classList.add("fresh");
+    };
 
     async function reply(userText) {
       interrupt();
       history.push({ role: "user", content: userText });
       el.you.textContent = userText;
-      el.say.textContent = "";
+      setSay("");
       setState("thinking");
       const my = ++turn;
       ctrl = new AbortController();
@@ -349,7 +432,7 @@
           const clean = ch.text.replace(/[*_#`>]+/g, "");
           full += clean;
           pending += clean;
-          el.say.textContent = full;
+          setSay(full);
           // Speak sentence by sentence as the reply arrives.
           let m;
           while ((m = pending.match(/^([\s\S]*?[.!?…:;])(\s+|$)/)) && m[1].trim().length > 1) {
@@ -365,7 +448,7 @@
       } catch (e) {
         if (e.name === "AbortError" || my !== turn) return;
         ctrl = null;
-        el.say.textContent = T("I couldn't answer just now. Say that again?", "Não consegui responder agora. Podes repetir?");
+        setSay(T("I couldn't answer just now. Say that again?", "Não consegui responder agora. Podes repetir?"));
         say(el.say.textContent);
       }
     }
@@ -466,7 +549,7 @@
     setState("listening");
     startRec();
     const hello = lang.startsWith("pt") ? `Olá${name ? " " + name : ""}, estou a ouvir.` : `Hi${name ? " " + name : ""}, I'm listening.`;
-    el.say.textContent = hello;
+    setSay(hello);
     say(hello);
   }
   window.__LYRA_LIVE__ = { open: openLive, viewer: openViewer };

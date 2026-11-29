@@ -20,7 +20,7 @@
   if (window.__LYRA_LOCAL__) return;
 
   // Make sure visitors always run the newest Lyra: if the published version changed, reload once.
-  const LYRA_VERSION = "9";
+  const LYRA_VERSION = "10";
   if (/^https?:$/.test(location.protocol))
     fetch("./version.json?t=" + Date.now(), { cache: "no-store" })
       .then((r) => (r.ok ? r.json() : null))
@@ -933,6 +933,20 @@
   // -------------------------------------------------------------------- LLM
   // AI settings live in sessionStorage by default (cleared when the tab closes),
   // or localStorage when the user ticks "Remember on this device".
+  // The engine baked into lyra-config.js (a Groq key by default). It makes Lyra
+  // answer in well under a second instead of waiting on the free public tier.
+  function builtinAI() {
+    const c = (window.LYRA_CONFIG && window.LYRA_CONFIG.ai) || null;
+    if (!c || !c.apiKey || !c.endpoint || !c.model) return null;
+    const p = PROVIDERS[c.provider] || PROVIDERS.custom;
+    return {
+      ...p,
+      ...c,
+      provider: c.provider || "custom",
+      fallback: p.noKey ? { ...PROVIDERS.free, provider: "free" } : null,
+      builtin: true,
+    };
+  }
   function aiConfig() {
     let c = null;
     try {
@@ -940,7 +954,8 @@
     } catch {}
     if (!c) c = LS.get(AI_KEY, null);
     // Only a Pollinations sign-in is kept; anything else is from the old "Connect AI" panel.
-    return c && c.provider === "pollinations" && c.apiKey ? c : { ...PROVIDERS.free, provider: "free", builtin: true };
+    if (c && c.provider === "pollinations" && c.apiKey) return c;
+    return builtinAI() || { ...PROVIDERS.free, provider: "free", builtin: true };
   }
   const isFree = () => aiConfig().provider === "free";
   function setAIConfig(cfg, remember) {
@@ -968,20 +983,28 @@
     const d = detail && detail.replace(/\s+/g, " ").slice(0, 220);
     if (/turnstile/i.test(detail || ""))
       return "Lyra's free AI only answers on the published site (gabriel13-gamer.github.io). Open Lyra there to chat for free.";
-    if (status === 429) return "Lyra's free AI is busy right now. Wait a few seconds and press regenerate.";
+    if (status === 429) return "Lyra is handling a lot of requests right now. Give it a second and try again.";
     if (status === 401 || status === 403)
-      return `The AI provider rejected the key${d ? ` (${d})` : ""}. Please try again.`;
+      return `The AI provider rejected the key${d ? ` (${d})` : ""}. Check it in Settings and try again.`;
     if (status === 402) return "Your AI provider balance or budget is used up. Top up or raise the budget, then try again.";
     if (status === 404) return `The AI provider couldn't find that model or endpoint${d ? ` (${d})` : ""}. Please try again.`;
-    if (status >= 500) return "Lyra's free AI is having trouble right now. Please try again in a moment.";
+    if (status === 400 && /model/i.test(d)) return `That model isn't available right now${d ? ` (${d})` : ""}. Pick another model and try again.`;
+    if (status >= 500) return "The AI provider is having trouble right now. Please try again in a moment.";
     return d ? `AI request failed: ${d}` : `AI request failed (${status}).`;
   }
 
   // The free tier allows one request at a time per visitor, so requests are queued.
   let llmQueue = Promise.resolve();
   const waitFor = (sec) => {
-    const m = String(sec || "").match(/(?:wait|retry after|retry in|try again in)\s*(\d+)\s*s/i);
-    return m ? Math.min(60, +m[1]) : 0;
+    const t = String(sec || "");
+    // Providers phrase this many ways: "retry after 12", "try again in 1.5s",
+    // "try again in 480ms", or a bare "retry-after: 3" header.
+    const m = t.match(/(?:wait|retry after|retry in|try again in|available in)[^\d]{0,12}([\d.]+)\s*(ms|s|seconds?)?/i);
+    if (!m) return 0;
+    let n = parseFloat(m[1]);
+    if (!isFinite(n)) return 0;
+    if (/^ms$/i.test(m[2] || "")) n /= 1000;
+    return Math.max(0, Math.min(60, Math.ceil(n)));
   };
   const sleep = (ms, signal) =>
     new Promise((resolve, reject) => {
@@ -992,6 +1015,13 @@
   // Lyra 1's engine order. Pollinations' free tier allows one reply every 45 seconds,
   // so while it cools down Lyra starts with the other free engines instead.
   function fastCfg(codey) {
+    // A configured engine (Groq by default) is far faster than the free tier, so
+    // it always goes first. Its fallbackModels are hedged behind it.
+    const b = builtinAI();
+    if (b) {
+      const alts = (b.fallbackModels || []).filter((m) => m && m !== b.model).map((m) => ({ ...b, model: m, hedge: null, fallback: null }));
+      return { ...b, hedge: alts.length ? alts : null, hedgeDelay: 1400 };
+    }
     const engine = (m) => ({ ...PROVIDERS.llm7, provider: "llm7", model: m });
     const free = { ...PROVIDERS.free, provider: "free" };
     const others = codey ? [engine("codestral-latest"), engine("gpt-oss:20b")] : [engine("gpt-oss:20b"), engine("mistral-Nemo-Instruct-2407")];
@@ -1057,6 +1087,9 @@
     const payload = { model: cfg.model, messages, stream: cfg.provider === "free" ? false : stream };
     if (maxTokens) payload.max_tokens = maxTokens;
     if (cfg.provider === "free") payload.referrer = "lyra-ai";
+    // groq's gpt-oss models spend their budget on hidden reasoning by default, which
+    // both slows the first word down and can leave the visible reply empty.
+    if (/^openai\/gpt-oss/i.test(cfg.model || "")) payload.reasoning_effort = "low";
     const run = async () => {
       let lastErr;
       for (let attempt = 0; attempt < 4; attempt++) {
@@ -1242,48 +1275,14 @@
       r.readAsDataURL(blob);
     });
 
-  async function generateImage(prompt, w, h, signal, onWait) {
-    // Always the free anonymous image service: it needs no sign-in and no Pollen.
-    // It allows one image every 45 seconds per visitor, so wait out the gap first.
-    {
-      const gap = 46000 - (Date.now() - (LS.get("lyra.lastImage", 0) || 0));
-      if (gap > 0) {
-        onWait?.(Math.ceil(gap / 1000));
-        await sleep(gap, signal);
-      }
-      let last = "Lyra's free image generator is busy. Please try again in a minute.";
-      for (let attempt = 0; attempt < 6; attempt++) {
-        const seed = Math.floor(Math.random() * 1e9);
-        const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=${w}&height=${h}&seed=${seed}&nologo=true&referrer=lyra-ai`;
-        let r;
-        try {
-          r = await realFetch(url, { signal });
-        } catch (e) {
-          if (e.name === "AbortError") throw e;
-          await sleep(3000, signal);
-          continue;
-        }
-        if (r.ok) {
-          const blob = await r.blob();
-          if (blob.type.startsWith("image/")) {
-            LS.set("lyra.lastImage", Date.now());
-            return downscaleImage(blob, 1600);
-          }
-        } else {
-          const t = await r.text().catch(() => "");
-          const limited = r.status === 429 || /FREE_LIMIT|limit reached/i.test(t);
-          if (r.status < 500 && !limited) {
-            last = friendlyError(r.status, t);
-            break;
-          }
-          const wait = Math.min(50, (waitFor(t) || 6 + attempt * 4) + 1);
-          onWait?.(wait);
-          await sleep(wait * 1000, signal);
-        }
-      }
-      throw new Error(last);
-    }
-    if (cfg.provider === "pollinations") {
+  // Images come from three places, fastest first: a Pollinations key (no per-visitor
+  // limit), an OpenAI key, then the anonymous free studio. The anonymous tier used to
+  // be held back by a hard 46-second wait for every image, which is what made images
+  // feel so slow. It only needs a short cool-off now and short retries on a busy 429.
+  async function generateImage(prompt, w, h, signal, onWait, cfgIn) {
+    const cfg = cfgIn || aiConfig();
+
+    if (cfg.provider === "pollinations" && cfg.apiKey) {
       const seed = Math.floor(Math.random() * 1e9);
       const url = `https://gen.pollinations.ai/image/${encodeURIComponent(prompt)}?model=zimage&width=${w}&height=${h}&seed=${seed}&nologo=true`;
       const r = await realFetch(url, { headers: { Authorization: `Bearer ${cfg.apiKey}` }, signal });
@@ -1292,7 +1291,8 @@
       if (!blob.type.startsWith("image/")) throw new Error("Image generation failed. Please try again.");
       return downscaleImage(blob, 1600);
     }
-    if (cfg.provider === "openai") {
+
+    if (cfg.provider === "openai" && cfg.apiKey) {
       const size = w > h ? "1536x1024" : h > w ? "1024x1536" : "1024x1024";
       const r = await realFetch("https://api.openai.com/v1/images/generations", {
         method: "POST",
@@ -1307,7 +1307,50 @@
       if (j.data?.[0]?.url) return j.data[0].url;
       throw new Error("Image generation failed. Please try again.");
     }
-    throw new Error("Image generation in local mode needs Pollinations or OpenAI. Connect one in Local mode settings.");
+
+    // Anonymous free studio: one image at a time per visitor, so keep a short gap
+    // and lean on retry-after when it says it is busy.
+    const gap = 2500 - (Date.now() - (LS.get("lyra.lastImage", 0) || 0));
+    if (gap > 0) await sleep(gap, signal);
+
+    let last = "Lyra's image studio is busy. Please try again in a few seconds.";
+    let wait = 0;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      if (wait) {
+        onWait?.(Math.min(45, wait));
+        await sleep(wait * 1000, signal);
+      }
+      const seed = Math.floor(Math.random() * 1e9);
+      // turbo is the quickest free model; flux looks nicer but takes several times longer.
+      const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=${w}&height=${h}&seed=${seed}&model=turbo&nologo=true&referrer=lyra-ai`;
+      let r;
+      try {
+        r = await realFetch(url, { signal });
+      } catch (e) {
+        if (e.name === "AbortError") throw e;
+        wait = 1.5;
+        continue;
+      }
+      if (r.ok) {
+        const blob = await r.blob();
+        if (blob.type.startsWith("image/")) {
+          LS.set("lyra.lastImage", Date.now());
+          return downscaleImage(blob, 1600);
+        }
+        wait = 1.5;
+        continue;
+      }
+      const t = await r.text().catch(() => "");
+      const limited = r.status === 429 || /FREE_LIMIT|limit reached|queue/i.test(t);
+      if (r.status < 500 && !limited) {
+        last = friendlyError(r.status, t);
+        break;
+      }
+      if (r.status === 429 || limited) LS.set("lyra.lastImage", Date.now());
+      last = "Lyra's image studio is busy. Please try again in a few seconds.";
+      wait = Math.min(40, waitFor(t) || 2 + attempt * 2);
+    }
+    throw new Error(last);
   }
 
   // --------------------------------------------------------------- memory
@@ -1588,12 +1631,13 @@
         const [ratio, w, h] = aspectFor(prompt + " " + p);
         send({ type: "image_pending", prompt: p, aspect_ratio: ratio });
         try {
+          const t0 = Date.now();
           let waited = false;
           const url = await generateImage(p, w, h, upstream.signal, (sec) => {
             waited = true;
-            send({ type: "tool_start", name: "image_wait", label: "Getting your image ready", detail: `the free image studio makes one image every 45 seconds, starting in about ${sec}s` });
-          });
-          if (waited) send({ type: "tool_end", name: "image_wait", label: "Image ready" });
+            send({ type: "tool_start", name: "image_wait", label: "Getting your image ready", detail: `the image studio is busy, retrying in about ${sec}s` });
+          }, cfg);
+          if (waited) send({ type: "tool_end", name: "image_wait", label: "Image ready", detail: `${((Date.now() - t0) / 1000).toFixed(1)}s` });
           const image = { id: uid("img"), url, prompt: p, aspect_ratio: ratio };
           asst.meta.images = [...(asst.meta.images || []), image];
           send({ type: "image", image });
