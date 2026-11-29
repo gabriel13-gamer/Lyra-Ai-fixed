@@ -25,6 +25,7 @@
 
   // Providers with an OpenAI-compatible /chat/completions endpoint that allow browser (CORS) calls.
   const PROVIDERS = {
+    free: { label: "Lyra Free", endpoint: "https://text.pollinations.ai/openai", model: "openai", noKey: true },
     pollinations: { label: "Pollinations", endpoint: "https://gen.pollinations.ai/v1/chat/completions", model: "openai/gpt-5.4-nano", keyUrl: "https://enter.pollinations.ai" },
     openrouter: { label: "OpenRouter", endpoint: "https://openrouter.ai/api/v1/chat/completions", model: "openrouter/auto", keyUrl: "https://openrouter.ai/keys" },
     groq: { label: "Groq", endpoint: "https://api.groq.com/openai/v1/chat/completions", model: "llama-3.3-70b-versatile", keyUrl: "https://console.groq.com/keys" },
@@ -91,7 +92,7 @@
   function freshState() {
     return {
       v: 1,
-      user: { id: "local", name: "", email: "Local mode · saved in this browser", avatar_url: null },
+      user: { id: "local", name: "", email: "Free · saved in this browser", avatar_url: null },
       settings: { theme: "dark", accent: "amber", defaultModel: "smart" },
       conversations: [],
       messages: {},
@@ -113,6 +114,7 @@
         data = LS.get("lyra.local.state", null);
       }
       if (data && typeof data === "object") S = { ...freshState(), ...data };
+      if (S.user?.email === "Local mode · saved in this browser") S.user = { ...S.user, email: "Free · saved in this browser" };
     })();
     return loaded;
   }
@@ -223,11 +225,14 @@
     return rest;
   }
 
+  // Every model is free: they all run on Lyra's built-in free AI, each tuned for a different job.
   const PRESETS = [
-    { id: "smart", label: "Lyra Smart", desc: "Balanced for everyday questions", effort: "medium" },
-    { id: "fast", label: "Lyra Fast", desc: "Quick, to-the-point answers", effort: "low" },
-    { id: "reason", label: "Lyra Reason", desc: "Thinks step by step on hard problems", effort: "high" },
-    { id: "creative", label: "Lyra Creative", desc: "Writing, stories and brainstorming", effort: "medium" },
+    { id: "smart", label: "Lyra Smart", desc: "Free · Balanced for everyday questions" },
+    { id: "fast", label: "Lyra Fast", desc: "Free · Quick, to-the-point answers" },
+    { id: "reason", label: "Lyra Reason", desc: "Free · Thinks step by step on hard problems" },
+    { id: "creative", label: "Lyra Creative", desc: "Free · Writing, stories and brainstorming" },
+    { id: "code", label: "Lyra Code", desc: "Free · Programming, debugging and reviews" },
+    { id: "tutor", label: "Lyra Tutor", desc: "Free · Patient explanations and practice" },
   ];
   const presetOf = (id) => PRESETS.find((p) => p.id === id) || PRESETS[0];
 
@@ -243,7 +248,7 @@
       case "bootstrap":
         return json({
           settings: S.settings,
-          presets: PRESETS.map(({ effort, ...p }) => p),
+          presets: PRESETS,
           auth: { user: S.user, google_enabled: false },
           local: true,
         });
@@ -322,8 +327,6 @@
       case "chat":
         return chat(b, init.signal);
 
-      case "parallel-mind":
-        return json(await parallelMind(b, init.signal));
 
       case "local":
         if (a1 === "backup") return json(S);
@@ -687,8 +690,9 @@
       c = JSON.parse(sessionStorage.getItem(AI_KEY) || "null");
     } catch {}
     if (!c) c = LS.get(AI_KEY, null);
-    return c && c.endpoint ? c : null;
+    return c && c.endpoint ? c : { ...PROVIDERS.free, provider: "free", builtin: true };
   }
+  const isFree = () => aiConfig().provider === "free";
   function setAIConfig(cfg, remember) {
     try {
       sessionStorage.removeItem(AI_KEY);
@@ -704,65 +708,102 @@
     }
     dispatchEvent(new CustomEvent("lyra:ai", { detail: aiConfig() }));
   }
-  const aiReady = () => {
-    const c = aiConfig();
-    return !!(c && c.endpoint && c.model && (c.apiKey || PROVIDERS[c.provider]?.noKey || c.provider === "custom"));
-  };
+  const aiReady = () => true;
   class NeedsAIError extends Error {}
   function requireAI() {
-    if (aiReady()) return aiConfig();
-    dispatchEvent(new CustomEvent("lyra:need-ai"));
-    throw new NeedsAIError(
-      "Lyra is running in local mode and needs an AI provider. Click “Connect AI” to sign in with Pollinations or add your own API key.",
-    );
+    return aiConfig();
   }
 
   function friendlyError(status, detail) {
     const d = detail && detail.replace(/\s+/g, " ").slice(0, 220);
-    if (status === 429) return "The AI provider is rate-limiting requests. Wait a few seconds and try again.";
+    if (/turnstile/i.test(detail || ""))
+      return "Lyra's free AI only answers on the published site (gabriel13-gamer.github.io). Open Lyra there to chat for free.";
+    if (status === 429) return "Lyra's free AI is busy right now. Wait a few seconds and press regenerate.";
     if (status === 401 || status === 403)
-      return `The AI provider rejected the key${d ? ` (${d})` : ""}. Reconnect in Local mode settings.`;
+      return `The AI provider rejected the key${d ? ` (${d})` : ""}. Please try again.`;
     if (status === 402) return "Your AI provider balance or budget is used up. Top up or raise the budget, then try again.";
-    if (status === 404) return `The AI provider couldn't find that model or endpoint${d ? ` (${d})` : ""}. Check the model name in Local mode settings.`;
-    if (status >= 500) return "The AI provider is having trouble right now. Please try again in a moment.";
+    if (status === 404) return `The AI provider couldn't find that model or endpoint${d ? ` (${d})` : ""}. Please try again.`;
+    if (status >= 500) return "Lyra's free AI is having trouble right now. Please try again in a moment.";
     return d ? `AI request failed: ${d}` : `AI request failed (${status}).`;
   }
 
-  async function llmRequest(messages, { stream = false, signal, maxTokens } = {}) {
+  // The free tier allows one request at a time per visitor, so requests are queued.
+  let llmQueue = Promise.resolve();
+  const waitFor = (sec) => {
+    const m = String(sec || "").match(/(?:wait|retry after|try again in)\s*(\d+)\s*s/i);
+    return m ? Math.min(60, +m[1]) : 0;
+  };
+  const sleep = (ms, signal) =>
+    new Promise((resolve, reject) => {
+      const t = setTimeout(resolve, ms);
+      signal?.addEventListener("abort", () => (clearTimeout(t), reject(new DOMException("Aborted", "AbortError"))), { once: true });
+    });
+
+  async function llmRequest(messages, { stream = false, signal, maxTokens, onWait } = {}) {
     const cfg = requireAI();
     const payload = { model: cfg.model, messages, stream };
     if (maxTokens) payload.max_tokens = maxTokens;
-    let lastErr;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      let res;
-      try {
-        res = await realFetch(cfg.endpoint, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {}),
-        },
-        body: JSON.stringify(payload),
-        signal,
-      });
-      } catch (e) {
-        if (e.name === "AbortError") throw e;
-        throw new Error(
-          cfg.provider === "ollama"
-            ? "Couldn't reach Ollama. Make sure it's running and started with OLLAMA_ORIGINS set to this site."
-            : "Couldn't reach the AI provider (network or CORS error). Check the endpoint in Local mode settings.",
-        );
+    if (cfg.provider === "free") payload.referrer = "lyra-ai";
+    const run = async () => {
+      let lastErr;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        let res;
+        try {
+          res = await realFetch(cfg.endpoint, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              ...(cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {}),
+            },
+            body: JSON.stringify(payload),
+            signal,
+          });
+        } catch (e) {
+          if (e.name === "AbortError") throw e;
+          lastErr = new Error(
+            cfg.provider === "ollama"
+              ? "Couldn't reach Ollama. Make sure it's running and started with OLLAMA_ORIGINS set to this site."
+              : "Couldn't reach Lyra's AI. Check your internet connection and try again.",
+          );
+          await sleep(1500 * (attempt + 1), signal);
+          continue;
+        }
+        if (res.ok) {
+          const ct = res.headers.get("content-type") || "";
+          // The free tier sometimes answers 200 with a plain-text "limit reached" notice.
+          if (!ct.includes("json") && !ct.includes("event-stream")) {
+            const t = await res.text();
+            const wait = waitFor(t);
+            if (/limit reached|at its limit|queue/i.test(t) && attempt < 3) {
+              onWait?.(wait || 10);
+              await sleep((wait || 10) * 1000, signal);
+              continue;
+            }
+            return new Response(JSON.stringify({ choices: [{ message: { content: t } }] }), {
+              headers: { "content-type": "application/json" },
+            });
+          }
+          return res;
+        }
+        let detail = "";
+        try {
+          detail = (await res.text()).slice(0, 300);
+        } catch {}
+        lastErr = new Error(friendlyError(res.status, detail));
+        if (res.status !== 429 && res.status < 500) break;
+        const wait = waitFor(detail) || 4 * (attempt + 1);
+        onWait?.(wait);
+        await sleep(wait * 1000, signal);
       }
-      if (res.ok) return res;
-      let detail = "";
-      try {
-        detail = (await res.text()).slice(0, 300);
-      } catch {}
-      lastErr = new Error(friendlyError(res.status, detail));
-      if (res.status !== 429 && res.status < 500) break;
-      await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
-    }
-    throw lastErr;
+      throw lastErr;
+    };
+    if (cfg.provider !== "free") return run();
+    const job = llmQueue.then(run, run);
+    llmQueue = job.then(
+      (r) => r,
+      () => {},
+    );
+    return job;
   }
 
   async function llmText(messages, opts = {}) {
@@ -849,8 +890,37 @@
       r.readAsDataURL(blob);
     });
 
-  async function generateImage(prompt, w, h, signal) {
+  async function generateImage(prompt, w, h, signal, onWait) {
     const cfg = requireAI();
+    if (cfg.provider !== "openai" && !(cfg.provider === "pollinations" && cfg.apiKey)) {
+      let last = "Lyra's free image generator is busy. Please try again in a minute.";
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const seed = Math.floor(Math.random() * 1e9);
+        const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=${w}&height=${h}&seed=${seed}&nologo=true&referrer=lyra-ai`;
+        let r;
+        try {
+          r = await realFetch(url, { signal });
+        } catch (e) {
+          if (e.name === "AbortError") throw e;
+          await sleep(3000, signal);
+          continue;
+        }
+        if (r.ok) {
+          const blob = await r.blob();
+          if (blob.type.startsWith("image/")) return downscaleImage(blob, 1600);
+        } else {
+          const t = await r.text().catch(() => "");
+          if (r.status < 500 && r.status !== 429) {
+            last = friendlyError(r.status, t);
+            break;
+          }
+          const wait = waitFor(t) || 6 + attempt * 4;
+          onWait?.(wait);
+          await sleep(wait * 1000, signal);
+        }
+      }
+      throw new Error(last);
+    }
     if (cfg.provider === "pollinations") {
       const seed = Math.floor(Math.random() * 1e9);
       const url = `https://gen.pollinations.ai/image/${encodeURIComponent(prompt)}?model=zimage&width=${w}&height=${h}&seed=${seed}&nologo=true`;
@@ -906,7 +976,7 @@
     const parts = [
       "You are Lyra, a warm, sharp and genuinely helpful AI assistant. You explain clearly, think carefully, and admit uncertainty instead of guessing.",
       "Format answers in Markdown. Use headings and lists only when they help. Use fenced code blocks with a language tag for code. Write math with \\( ... \\) inline and \\[ ... \\] for display.",
-      "You are running in Lyra's local mode: you cannot browse the live web unless search results are provided below, and you cannot see images the user attaches (only their filenames).",
+      "You cannot browse the live web unless search results are provided below, and you cannot see images the user attaches (only their filenames).",
     ];
     if (clock?.local) parts.push(`The user's local time is ${clock.local}${clock.tz ? ` (${clock.tz})` : ""}.`);
     if (S.user?.name) parts.push(`The user's name is ${S.user.name}.`);
@@ -919,6 +989,12 @@
     if (st.customInstructions) parts.push(`The user's custom instructions (follow them): ${st.customInstructions}`);
     if (preset.id === "fast") parts.push("Be fast and concise: answer in as few words as fully solves the request.");
     if (preset.id === "creative") parts.push("Be imaginative, vivid and original. Offer bold ideas and polished prose.");
+    if (preset.id === "code")
+      parts.push(
+        "You are an expert software engineer. Give correct, idiomatic, production-quality code in fenced blocks with the language tag. Explain the key decisions briefly, point out bugs and edge cases, and prefer complete runnable examples.",
+      );
+    if (preset.id === "tutor" && tool !== "study")
+      parts.push("Act as a patient tutor. Explain step by step with simple examples, check understanding with a short question, and give hints before full solutions.");
     if (preset.id === "reason" || tool === "think") parts.push("Reason step by step and double-check your work before giving the final answer.");
     if (tool === "study")
       parts.push(
@@ -976,6 +1052,23 @@
 
   const NEEDS_FRESH =
     /\b(latest|news|today|tonight|yesterday|this week|current(ly)?|right now|recent(ly)?|202[4-9]|who (won|is the)|price of|weather|score|release date|look up|search (for|the web))\b/i;
+
+  // Fast, offline chat title: drop filler words, keep the topic, capitalize.
+  function quickTitle(t) {
+    let x = String(t).replace(/```[\s\S]*?```/g, " ").replace(/https?:\/\/\S+/g, " ").replace(/\s+/g, " ").trim();
+    x = x
+      .replace(/^((hey|hi|hello|ok|okay|so|please|pls|yo)( there| lyra)?[,!.\s]+)+/i, "")
+      .replace(/^(can|could|would|will) you (please )?/i, "")
+      .replace(/^(i (want|need|would like) (you )?to|help me( to)?|tell me|show me|give me|explain( to me)?|how do i|how to)\s+/i, (m) =>
+        /explain|how/i.test(m) ? m.replace(/\s+$/, " ") : "",
+      )
+      .replace(/[?!.]+$/, "");
+    const list = x.split(" ").filter(Boolean).slice(0, 7);
+    while (list.length > 2 && /^(to|me|like|i|a|an|the|of|and|for|with|in|on|my|is|are|please)$/i.test(list[list.length - 1])) list.pop();
+    const words = list.join(" ");
+    const out = words.length > 52 ? words.slice(0, 50).replace(/\s+\S*$/, "") + "…" : words;
+    return out ? out[0].toUpperCase() + out.slice(1) : "";
+  }
 
   // ------------------------------------------------------------------ chat
   function chat(b, signal) {
@@ -1172,7 +1265,16 @@
       if (md === "continue") messages.push({ role: "user", content: "Continue exactly where you stopped. Do not repeat anything." });
 
       try {
-        for await (const chunk of llmStream(messages, { signal: upstream.signal })) {
+        let waiting = false;
+        const onWait = (sec) => {
+          waiting = true;
+          send({ type: "tool_start", name: "queue", label: "Lyra Free is busy, waiting for a free slot", detail: `retrying in about ${sec}s` });
+        };
+        for await (const chunk of llmStream(messages, { signal: upstream.signal, onWait })) {
+          if (waiting) {
+            waiting = false;
+            send({ type: "tool_end", name: "queue", label: "Got a free slot" });
+          }
           if (chunk.thinking) {
             asst.meta.thinking = (asst.meta.thinking || "") + chunk.thinking;
             send({ type: "thinking", text: chunk.thinking });
@@ -1203,9 +1305,11 @@
 
       async function finalize(c, list, mdx, firstPrompt) {
         c.updated_at = now();
+        if (asst?.content) asst.content = asst.content.replace(/\n+\s*-{3,}\s*\n+[^\n]*(Pollinations|🌸)[\s\S]*$/i, "").trimEnd();
         if (c.title === "New chat" && mdx !== "continue" && firstPrompt) {
           let title = "";
-          try {
+          if (isFree()) title = quickTitle(firstPrompt);
+          else try {
             title = await Promise.race([
               llmText(
                 [
@@ -1233,63 +1337,6 @@
     });
 
     return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
-  }
-
-  // ---------------------------------------------------------- parallel mind
-  const PERSPECTIVES = {
-    Inventor: "You are the Inventor. Propose the most original, ambitious approach. Think laterally and suggest ideas others would miss.",
-    Analyst: "You are the Analyst. Break the problem down rigorously, quantify where possible, compare options and state assumptions explicitly.",
-    Builder: "You are the Builder. Give the most practical, concrete, step-by-step plan someone could start on today, with tools and order of work.",
-  };
-  async function parallelMind(b, signal) {
-    const prompt = String(b.prompt || "").trim();
-    if (!prompt) fail("Write a prompt first");
-    const st = S.settings || {};
-    const lang = st.language && st.language !== "auto" ? ` Reply in ${st.language}.` : " Reply in the language of the prompt.";
-    const names = Object.keys(PERSPECTIVES);
-    const drafts = await Promise.all(
-      names.map(async (name) => {
-        try {
-          const textOut = await llmText(
-            [
-              { role: "system", content: PERSPECTIVES[name] + " Be focused: at most ~250 words, Markdown." + lang },
-              { role: "user", content: prompt },
-            ],
-            { signal },
-          );
-          return { perspective: name, text: textOut };
-        } catch (e) {
-          if (e.name === "AbortError") throw e;
-          return { perspective: name, text: "", error: e.message };
-        }
-      }),
-    );
-    const usable = drafts.filter((d) => d.text);
-    if (!usable.length) fail(drafts[0]?.error || "No perspective could answer. Please try again.", 502);
-    const draftBlock = usable.map((d) => `### ${d.perspective}\n${d.text}`).join("\n\n");
-    const critique = await llmText(
-      [
-        {
-          role: "system",
-          content:
-            "You are the Critic. Compare the drafts below. Point out weaknesses, hidden assumptions, risks and where they disagree. Be specific and brief (bullets, max ~200 words)." + lang,
-        },
-        { role: "user", content: `Problem:\n${prompt}\n\nDrafts:\n${draftBlock}` },
-      ],
-      { signal },
-    ).catch(() => "");
-    const result = await llmText(
-      [
-        {
-          role: "system",
-          content:
-            "You are the Synthesizer. Using the drafts and the critique, write the single best answer to the problem. Combine the strongest ideas, fix the weaknesses the critic found, and end with a short 'Open questions' section listing any unresolved disagreements or uncertainty. Use Markdown." + lang,
-        },
-        { role: "user", content: `Problem:\n${prompt}\n\nDrafts:\n${draftBlock}\n\nCritique:\n${critique || "(none)"}` },
-      ],
-      { signal },
-    );
-    return { result, drafts, critique };
   }
 
   // ------------------------------------------------------ Pollinations sign-in
