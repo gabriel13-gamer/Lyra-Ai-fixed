@@ -1,0 +1,1441 @@
+/*!
+ * Lyra Local Mode
+ * ---------------------------------------------------------------------------
+ * Lets Lyra run with no backend at all (for example on GitHub Pages).
+ *
+ * How it works:
+ *  - On the first API call, Lyra checks whether the real server answers
+ *    GET /api/bootstrap with JSON. If it does, everything goes to the server
+ *    exactly as before ("server mode").
+ *  - If not, every /api/* request is answered right here in the browser
+ *    ("local mode"): chats, projects, files and memories are stored in
+ *    IndexedDB, and answers come from the AI provider you connect
+ *    (Pollinations sign-in, or any OpenAI-compatible endpoint + key).
+ *
+ * Force a mode:   localStorage.setItem("lyra.mode", '"local"' | '"server"')
+ * Connect AI:     use the "Connect AI" chip, or __LYRA_LOCAL__.setAIConfig({provider, endpoint, apiKey, model}, remember)
+ */
+(() => {
+  "use strict";
+  if (window.__LYRA_LOCAL__) return;
+
+  const realFetch = window.fetch.bind(window);
+  const rawBase = window.__API_BASE__;
+  const BASE = !rawBase || String(rawBase).startsWith("__PORT_") ? "" : String(rawBase);
+
+  // Providers with an OpenAI-compatible /chat/completions endpoint that allow browser (CORS) calls.
+  const PROVIDERS = {
+    pollinations: { label: "Pollinations", endpoint: "https://gen.pollinations.ai/v1/chat/completions", model: "openai/gpt-5.4-nano", keyUrl: "https://enter.pollinations.ai" },
+    openrouter: { label: "OpenRouter", endpoint: "https://openrouter.ai/api/v1/chat/completions", model: "openrouter/auto", keyUrl: "https://openrouter.ai/keys" },
+    groq: { label: "Groq", endpoint: "https://api.groq.com/openai/v1/chat/completions", model: "llama-3.3-70b-versatile", keyUrl: "https://console.groq.com/keys" },
+    gemini: { label: "Google Gemini", endpoint: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", model: "gemini-2.5-flash", keyUrl: "https://aistudio.google.com/apikey" },
+    openai: { label: "OpenAI", endpoint: "https://api.openai.com/v1/chat/completions", model: "gpt-4o-mini", keyUrl: "https://platform.openai.com/api-keys" },
+    ollama: { label: "Ollama (this computer)", endpoint: "http://localhost:11434/v1/chat/completions", model: "llama3.2", noKey: true },
+    custom: { label: "Custom (OpenAI-compatible)", endpoint: "", model: "" },
+  };
+  const AI_KEY = "lyra.ai";
+
+  const LS = {
+    get(key, fallback) {
+      try {
+        const v = localStorage.getItem(key);
+        return v == null ? fallback : JSON.parse(v);
+      } catch {
+        return fallback;
+      }
+    },
+    set(key, value) {
+      try {
+        value == null ? localStorage.removeItem(key) : localStorage.setItem(key, JSON.stringify(value));
+      } catch {}
+    },
+  };
+
+  const now = () => Date.now() / 1000;
+  const uid = (p) =>
+    p + "_" + (crypto.randomUUID ? crypto.randomUUID().replace(/-/g, "").slice(0, 16) : Math.random().toString(36).slice(2, 18));
+
+  // ---------------------------------------------------------------- storage
+  const DB_NAME = "lyra-local";
+  const STORE = "kv";
+  let dbPromise = null;
+  function openDB() {
+    if (dbPromise) return dbPromise;
+    dbPromise = new Promise((resolve, reject) => {
+      if (!("indexedDB" in window)) return reject(new Error("IndexedDB unavailable"));
+      const req = indexedDB.open(DB_NAME, 1);
+      req.onupgradeneeded = () => req.result.createObjectStore(STORE);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    return dbPromise;
+  }
+  async function idbGet(key) {
+    const db = await openDB();
+    return new Promise((resolve) => {
+      const r = db.transaction(STORE).objectStore(STORE).get(key);
+      r.onsuccess = () => resolve(r.result ?? null);
+      r.onerror = () => resolve(null);
+    });
+  }
+  async function idbSet(key, value) {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE, "readwrite");
+      tx.objectStore(STORE).put(value, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  function freshState() {
+    return {
+      v: 1,
+      user: { id: "local", name: "", email: "Local mode · saved in this browser", avatar_url: null },
+      settings: { theme: "dark", accent: "amber", defaultModel: "smart" },
+      conversations: [],
+      messages: {},
+      projects: [],
+      memories: [],
+      files: {},
+    };
+  }
+
+  let S = freshState();
+  let loaded = null;
+  function ensureLoaded() {
+    if (loaded) return loaded;
+    loaded = (async () => {
+      let data = null;
+      try {
+        data = await idbGet("state");
+      } catch {
+        data = LS.get("lyra.local.state", null);
+      }
+      if (data && typeof data === "object") S = { ...freshState(), ...data };
+    })();
+    return loaded;
+  }
+
+  let saveTimer = null;
+  function save(immediate) {
+    clearTimeout(saveTimer);
+    const run = () =>
+      idbSet("state", S).catch(() => {
+        // Fallback (without file contents) if IndexedDB is unavailable.
+        const lite = { ...S, files: {} };
+        LS.set("lyra.local.state", lite);
+      });
+    if (immediate) return run();
+    saveTimer = setTimeout(run, 250);
+  }
+  addEventListener("pagehide", () => saveTimer && save(true));
+  document.addEventListener("visibilitychange", () => document.visibilityState === "hidden" && saveTimer && save(true));
+
+  // ------------------------------------------------------------ mode detect
+  let mode = null;
+  let modePromise = null;
+  function setMode(m) {
+    mode = m;
+    window.__LYRA_MODE__ = m;
+    document.documentElement.dataset.lyraMode = m;
+    dispatchEvent(new CustomEvent("lyra:mode", { detail: m }));
+    return m;
+  }
+  function detectMode() {
+    if (modePromise) return modePromise;
+    modePromise = (async () => {
+      const forced = LS.get("lyra.mode", null);
+      if (forced === "local" || forced === "server") return setMode(forced);
+      // Static hosts can never run the Python backend; skip the network probe.
+      if (/\.github\.io$/i.test(location.hostname) && !BASE.startsWith("http")) return setMode("local");
+      try {
+        const ctl = new AbortController();
+        const t = setTimeout(() => ctl.abort(), 8000);
+        const r = await realFetch(`${BASE}/api/bootstrap`, { credentials: "same-origin", signal: ctl.signal });
+        clearTimeout(t);
+        const ct = r.headers.get("content-type") || "";
+        return setMode(ct.includes("json") && r.status < 500 ? "server" : "local");
+      } catch {
+        return setMode("local");
+      }
+    })();
+    return modePromise;
+  }
+
+  function apiPathOf(input) {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input && input.url;
+    if (!url) return null;
+    if (/^[a-z]+:/i.test(url)) {
+      try {
+        if (new URL(url).origin !== location.origin) return null;
+      } catch {
+        return null;
+      }
+    }
+    const i = url.indexOf("/api/");
+    return i < 0 ? null : url.slice(i);
+  }
+
+  window.fetch = async function lyraFetch(input, init) {
+    const path = apiPathOf(input);
+    if (!path) return realFetch(input, init);
+    const m = await detectMode();
+    if (m !== "local") return realFetch(input, init);
+    await ensureLoaded();
+    try {
+      return await route(((init && init.method) || "GET").toUpperCase(), path, init || {});
+    } catch (e) {
+      return json({ detail: (e && e.message) || "Something went wrong in local mode" }, (e && e.status) || 500);
+    }
+  };
+
+  // ---------------------------------------------------------------- helpers
+  function json(data, status = 200) {
+    return new Response(JSON.stringify(data), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+  }
+  function text(body, type = "text/plain") {
+    return new Response(body, { status: 200, headers: { "content-type": `${type}; charset=utf-8` } });
+  }
+  function fail(message, status = 400) {
+    const e = new Error(message);
+    e.status = status;
+    throw e;
+  }
+  function body(init) {
+    if (!init.body || typeof init.body !== "string") return {};
+    try {
+      return JSON.parse(init.body);
+    } catch {
+      return {};
+    }
+  }
+  const bool01 = (v) => (v ? 1 : 0);
+  const convById = (id) => S.conversations.find((c) => c.id === id);
+  const projById = (id) => S.projects.find((p) => p.id === id);
+  function publicFile(f) {
+    if (!f) return null;
+    const { text: _t, ...rest } = f;
+    if (rest.kind !== "image") delete rest.url;
+    return rest;
+  }
+
+  const PRESETS = [
+    { id: "smart", label: "Lyra Smart", desc: "Balanced for everyday questions", effort: "medium" },
+    { id: "fast", label: "Lyra Fast", desc: "Quick, to-the-point answers", effort: "low" },
+    { id: "reason", label: "Lyra Reason", desc: "Thinks step by step on hard problems", effort: "high" },
+    { id: "creative", label: "Lyra Creative", desc: "Writing, stories and brainstorming", effort: "medium" },
+  ];
+  const presetOf = (id) => PRESETS.find((p) => p.id === id) || PRESETS[0];
+
+  // ----------------------------------------------------------------- router
+  async function route(method, fullPath, init) {
+    const [path, qs = ""] = fullPath.split("?");
+    const q = new URLSearchParams(qs);
+    const seg = path.replace(/^\/api\//, "").split("/").filter(Boolean).map(decodeURIComponent);
+    const b = method === "GET" || method === "DELETE" ? {} : body(init);
+    const [a0, a1, a2] = seg;
+
+    switch (a0) {
+      case "bootstrap":
+        return json({
+          settings: S.settings,
+          presets: PRESETS.map(({ effort, ...p }) => p),
+          auth: { user: S.user, google_enabled: false },
+          local: true,
+        });
+
+      case "auth": {
+        if (a1 === "login" || a1 === "register") {
+          if (b.name) S.user = { ...S.user, name: String(b.name).trim() };
+          if (b.email) S.user = { ...S.user, email: String(b.email).trim() };
+          save();
+          return json({ user: S.user });
+        }
+        if (a1 === "logout") return json({ ok: true });
+        if (a1 === "me" && method === "PATCH") {
+          if (typeof b.name === "string") S.user = { ...S.user, name: b.name.trim() };
+          save();
+          return json({ user: S.user });
+        }
+        if (a1 === "me") return json({ user: S.user });
+        fail("Google sign-in needs the Lyra server.", 400);
+      }
+
+      case "settings":
+        if (method === "PATCH") {
+          S.settings = { ...S.settings, ...b };
+          save();
+        }
+        return json(S.settings);
+
+      case "conversations":
+        return conversations(method, a1, a2, q, b);
+
+      case "messages": {
+        for (const list of Object.values(S.messages)) {
+          const m = list.find((x) => x.id === a1);
+          if (m) {
+            if ("reaction" in b) m.meta = { ...m.meta, reaction: b.reaction };
+            save();
+            return json(m);
+          }
+        }
+        fail("Message not found", 404);
+      }
+
+      case "projects":
+        return projects(method, a1, b);
+
+      case "files":
+        if (method === "DELETE" && a1) {
+          delete S.files[a1];
+          save();
+          return json({ ok: true });
+        }
+        if (a1 && S.files[a1]) return json(publicFile(S.files[a1]));
+        fail("File not found", 404);
+
+      case "upload":
+        return upload(init);
+
+      case "memories":
+        return memories(method, a1, q, b);
+
+      case "search":
+        return json(search(q.get("q") || ""));
+
+      case "snippet": {
+        const blob = new Blob([b.content || ""], { type: "text/plain;charset=utf-8" });
+        return json({ url: URL.createObjectURL(blob), filename: b.filename });
+      }
+
+      case "tts":
+        return json({ speech: true, text: plainText(b.text || "") });
+
+      case "export":
+        return exportConversation(a1, q.get("format") || "md");
+
+      case "chat":
+        return chat(b, init.signal);
+
+      case "parallel-mind":
+        return json(await parallelMind(b, init.signal));
+
+      case "local":
+        if (a1 === "backup") return json(S);
+        if (a1 === "restore" && method === "POST") {
+          if (!b || !Array.isArray(b.conversations)) fail("That file isn't a Lyra backup.");
+          S = { ...freshState(), ...b };
+          await save(true);
+          return json({ ok: true });
+        }
+        if (a1 === "reset" && method === "POST") {
+          S = freshState();
+          await save(true);
+          return json({ ok: true });
+        }
+        if (a1 === "stats") return json(stats());
+        break;
+    }
+    fail(`Local mode doesn't support ${method} ${path} yet.`, 404);
+  }
+
+  function conversations(method, id, sub, q, b) {
+    if (!id) {
+      if (method === "DELETE") {
+        for (const c of S.conversations) delete S.messages[c.id];
+        S.conversations = [];
+        save();
+        return json({ ok: true });
+      }
+      const archived = q.get("archived") === "1";
+      return json(
+        S.conversations
+          .filter((c) => !!c.archived === archived)
+          .sort((x, y) => (y.updated_at || 0) - (x.updated_at || 0)),
+      );
+    }
+    const c = convById(id);
+    if (!c) fail("Conversation not found", 404);
+    if (sub === "export-text") return text(toMarkdown(c), "text/markdown");
+    if (method === "GET") return json({ conversation: c, messages: S.messages[id] || [] });
+    if (method === "PATCH") {
+      if ("title" in b) c.title = String(b.title || "New chat");
+      if ("pinned" in b) c.pinned = bool01(b.pinned);
+      if ("archived" in b) c.archived = bool01(b.archived);
+      if ("project_id" in b) c.project_id = b.project_id || null;
+      c.updated_at = now();
+      save();
+      return json(c);
+    }
+    if (method === "DELETE") {
+      S.conversations = S.conversations.filter((x) => x.id !== id);
+      delete S.messages[id];
+      save();
+      return json({ ok: true });
+    }
+    fail("Unsupported", 405);
+  }
+
+  function projectSummary(p) {
+    return {
+      ...p,
+      conversation_count: S.conversations.filter((c) => c.project_id === p.id && !c.archived).length,
+      file_count: Object.values(S.files).filter((f) => f.project_id === p.id).length,
+    };
+  }
+
+  function projects(method, id, b) {
+    if (!id) {
+      if (method === "POST") {
+        const p = {
+          id: uid("p"),
+          name: String(b.name || "Untitled project").slice(0, 120),
+          instructions: "",
+          model: null,
+          created_at: now(),
+          updated_at: now(),
+        };
+        S.projects.unshift(p);
+        save();
+        return json(projectSummary(p));
+      }
+      return json(S.projects.map(projectSummary));
+    }
+    const p = projById(id);
+    if (!p) fail("Project not found", 404);
+    if (method === "GET")
+      return json({
+        ...projectSummary(p),
+        conversations: S.conversations
+          .filter((c) => c.project_id === id && !c.archived)
+          .sort((x, y) => y.updated_at - x.updated_at),
+        files: Object.values(S.files)
+          .filter((f) => f.project_id === id)
+          .map(publicFile),
+        memories: S.memories.filter((m) => m.project_id === id),
+      });
+    if (method === "PATCH") {
+      for (const k of ["name", "instructions", "model"]) if (k in b) p[k] = b[k];
+      p.updated_at = now();
+      save();
+      return json(projectSummary(p));
+    }
+    if (method === "DELETE") {
+      S.projects = S.projects.filter((x) => x.id !== id);
+      for (const c of S.conversations) if (c.project_id === id) c.project_id = null;
+      for (const [fid, f] of Object.entries(S.files)) if (f.project_id === id) delete S.files[fid];
+      S.memories = S.memories.filter((m) => m.project_id !== id);
+      save();
+      return json({ ok: true });
+    }
+    fail("Unsupported", 405);
+  }
+
+  function memories(method, id, q, b) {
+    if (!id) {
+      if (method === "POST") {
+        const content = String(b.content || "").trim();
+        if (!content) fail("Memory is empty");
+        return json(addMemory(content, b.category || "fact", b.project_id || null));
+      }
+      if (method === "DELETE") {
+        const pid = q.get("project_id");
+        S.memories = pid ? S.memories.filter((m) => m.project_id !== pid) : S.memories.filter((m) => m.project_id);
+        save();
+        return json({ ok: true });
+      }
+      const pid = q.get("project_id");
+      return json(S.memories.filter((m) => (pid ? m.project_id === pid : !m.project_id)));
+    }
+    const m = S.memories.find((x) => x.id === id);
+    if (!m) fail("Memory not found", 404);
+    if (method === "PATCH") {
+      if (typeof b.content === "string") m.content = b.content.trim();
+      save();
+      return json(m);
+    }
+    if (method === "DELETE") {
+      S.memories = S.memories.filter((x) => x.id !== id);
+      save();
+      return json({ ok: true });
+    }
+    return json(m);
+  }
+
+  function addMemory(content, category = "fact", project_id = null) {
+    const dup = S.memories.find((m) => m.content.toLowerCase() === content.toLowerCase() && m.project_id === project_id);
+    if (dup) return dup;
+    const m = { id: uid("mem"), content, category, project_id, created_at: now() };
+    S.memories.unshift(m);
+    save();
+    return m;
+  }
+
+  // ----------------------------------------------------------------- files
+  const TEXT_EXT =
+    /\.(txt|md|markdown|csv|tsv|json|jsonl|xml|html?|css|js|jsx|ts|tsx|py|rb|go|rs|java|kt|c|h|cpp|hpp|cs|php|sh|ya?ml|toml|ini|sql|log|tex|swift|dart|lua|r|vue|svelte)$/i;
+
+  async function upload(init) {
+    const form = init.body;
+    if (!(form instanceof FormData)) fail("No file received");
+    const file = form.get("file");
+    if (!(file instanceof Blob)) fail("No file received");
+    const project_id = form.get("project_id") || null;
+    const name = file.name || "file";
+    const mime = file.type || "";
+    const f = { id: uid("f"), filename: name, mime, size: file.size, project_id, created_at: now(), kind: "file" };
+
+    if (mime.startsWith("image/")) {
+      f.kind = "image";
+      f.url = await downscaleImage(file);
+    } else if (mime === "application/pdf" || /\.pdf$/i.test(name)) {
+      f.kind = "pdf";
+      f.text = await pdfText(file).catch(() => "");
+    } else if (mime.startsWith("text/") || TEXT_EXT.test(name) || mime.includes("json")) {
+      f.kind = /\.(md|markdown|txt)$/i.test(name) ? "text" : "code";
+      f.text = await file.text();
+    } else if (/\.docx$/i.test(name)) {
+      f.kind = "doc";
+      f.text = await docxText(file).catch(() => "");
+    }
+    if (f.text) f.text = f.text.slice(0, 200000);
+    S.files[f.id] = f;
+    save();
+    return json(publicFile(f));
+  }
+
+  function downscaleImage(file, max = 1600) {
+    return new Promise((resolve) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const src = reader.result;
+        const img = new Image();
+        img.onload = () => {
+          const scale = Math.min(1, max / Math.max(img.width, img.height));
+          if (scale === 1 && file.size < 1.5e6) return resolve(src);
+          const c = document.createElement("canvas");
+          c.width = Math.round(img.width * scale);
+          c.height = Math.round(img.height * scale);
+          c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+          resolve(c.toDataURL("image/jpeg", 0.86));
+        };
+        img.onerror = () => resolve(src);
+        img.src = src;
+      };
+      reader.onerror = () => resolve(null);
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function pdfText(file) {
+    const ver = "4.10.38";
+    const pdfjs = await import(`https://cdn.jsdelivr.net/npm/pdfjs-dist@${ver}/build/pdf.min.mjs`);
+    pdfjs.GlobalWorkerOptions.workerSrc = `https://cdn.jsdelivr.net/npm/pdfjs-dist@${ver}/build/pdf.worker.min.mjs`;
+    const doc = await pdfjs.getDocument({ data: await file.arrayBuffer() }).promise;
+    const out = [];
+    for (let i = 1; i <= Math.min(doc.numPages, 60); i++) {
+      const page = await doc.getPage(i);
+      const tc = await page.getTextContent();
+      out.push(tc.items.map((it) => it.str).join(" "));
+    }
+    return out.join("\n\n");
+  }
+
+  async function docxText(file) {
+    // Minimal .docx reader: find word/document.xml inside the zip (stored or deflated).
+    const buf = new Uint8Array(await file.arrayBuffer());
+    const dv = new DataView(buf.buffer);
+    for (let i = 0; i < buf.length - 30; i++) {
+      if (dv.getUint32(i, true) !== 0x04034b50) continue;
+      const method = dv.getUint16(i + 8, true);
+      const csize = dv.getUint32(i + 18, true);
+      const nlen = dv.getUint16(i + 26, true);
+      const xlen = dv.getUint16(i + 28, true);
+      const name = new TextDecoder().decode(buf.subarray(i + 30, i + 30 + nlen));
+      if (name !== "word/document.xml") continue;
+      const data = buf.subarray(i + 30 + nlen + xlen, i + 30 + nlen + xlen + csize);
+      let xml;
+      if (method === 0) xml = new TextDecoder().decode(data);
+      else {
+        const ds = new DecompressionStream("deflate-raw");
+        xml = await new Response(new Blob([data]).stream().pipeThrough(ds)).text();
+      }
+      return xml
+        .replace(/<\/w:p>/g, "\n")
+        .replace(/<[^>]+>/g, "")
+        .replace(/&amp;/g, "&")
+        .replace(/&lt;/g, "<")
+        .replace(/&gt;/g, ">");
+    }
+    return "";
+  }
+
+  // ---------------------------------------------------------------- search
+  function snippetAround(content, q) {
+    const i = content.toLowerCase().indexOf(q.toLowerCase());
+    if (i < 0) return "";
+    const start = Math.max(0, i - 40);
+    return (start ? "…" : "") + content.slice(start, i + q.length + 60).replace(/\s+/g, " ") + "…";
+  }
+  function search(qRaw) {
+    const q = qRaw.trim();
+    if (!q) return [];
+    const ql = q.toLowerCase();
+    const out = [];
+    for (const c of S.conversations) {
+      if (c.title.toLowerCase().includes(ql)) {
+        out.push({ conversation: c, snippet: "" });
+        continue;
+      }
+      const hit = (S.messages[c.id] || []).find((m) => (m.content || "").toLowerCase().includes(ql));
+      if (hit) out.push({ conversation: c, snippet: snippetAround(hit.content, q) });
+    }
+    for (const p of S.projects) if (p.name.toLowerCase().includes(ql)) out.push({ project: p });
+    for (const f of Object.values(S.files))
+      if (f.project_id && f.filename.toLowerCase().includes(ql)) out.push({ file: publicFile(f) });
+    return out.slice(0, 30);
+  }
+
+  function stats() {
+    const bytes = new Blob([JSON.stringify(S)]).size;
+    return {
+      conversations: S.conversations.length,
+      messages: Object.values(S.messages).reduce((n, l) => n + l.length, 0),
+      projects: S.projects.length,
+      memories: S.memories.length,
+      files: Object.keys(S.files).length,
+      bytes,
+    };
+  }
+
+  // ---------------------------------------------------------------- export
+  function plainText(md) {
+    return String(md)
+      .replace(/```[\s\S]*?```/g, " (code block) ")
+      .replace(/`([^`]+)`/g, "$1")
+      .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+      .replace(/[*_#>~|]/g, "")
+      .replace(/\\\(|\\\)|\\\[|\\\]|\$\$?/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+  function toMarkdown(c) {
+    const lines = [`# ${c.title}`, ""];
+    for (const m of S.messages[c.id] || []) {
+      lines.push(m.role === "user" ? "## You" : "## Lyra", "", m.content || "", "");
+      for (const img of m.meta?.images || [])
+        lines.push(/^data:/.test(img.url) ? `[Image: ${img.prompt || "generated image"}]` : `![${img.prompt || "image"}](${img.url})`, "");
+      const src = m.meta?.sources || [];
+      if (src.length) lines.push("Sources:", ...src.map((s, i) => `${i + 1}. [${s.title}](${s.url})`), "");
+    }
+    return lines.join("\n");
+  }
+  function exportConversation(id, format) {
+    const c = convById(id);
+    if (!c) fail("Conversation not found", 404);
+    if (format === "json") return text(JSON.stringify({ conversation: c, messages: S.messages[id] || [] }, null, 2), "application/json");
+    if (format === "txt")
+      return text(
+        (S.messages[id] || []).map((m) => `${m.role === "user" ? "You" : "Lyra"}:\n${plainText(m.content || "")}\n`).join("\n"),
+      );
+    return text(toMarkdown(c), "text/markdown");
+  }
+  // Export menu items are plain links, so handle them before the browser navigates.
+  document.addEventListener(
+    "click",
+    async (e) => {
+      if (mode !== "local") return;
+      const a = e.target && e.target.closest && e.target.closest('a[href*="/api/export/"]');
+      if (!a) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const path = apiPathOf(a.getAttribute("href"));
+      const [p, qs] = path.split("?");
+      const id = decodeURIComponent(p.split("/").pop());
+      const format = new URLSearchParams(qs).get("format") || "md";
+      await ensureLoaded();
+      try {
+        const res = exportConversation(id, format);
+        const blob = await res.blob();
+        const c = convById(id);
+        const safe = (c?.title || "lyra-chat").replace(/[^\w\- ]+/g, "").trim().replace(/\s+/g, "-") || "lyra-chat";
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(blob);
+        link.download = `${safe}.${format}`;
+        document.body.appendChild(link);
+        link.click();
+        setTimeout(() => (URL.revokeObjectURL(link.href), link.remove()), 1000);
+      } catch (err) {
+        console.error(err);
+      }
+    },
+    true,
+  );
+
+  // -------------------------------------------------------------------- LLM
+  // AI settings live in sessionStorage by default (cleared when the tab closes),
+  // or localStorage when the user ticks "Remember on this device".
+  function aiConfig() {
+    let c = null;
+    try {
+      c = JSON.parse(sessionStorage.getItem(AI_KEY) || "null");
+    } catch {}
+    if (!c) c = LS.get(AI_KEY, null);
+    return c && c.endpoint ? c : null;
+  }
+  function setAIConfig(cfg, remember) {
+    try {
+      sessionStorage.removeItem(AI_KEY);
+    } catch {}
+    LS.set(AI_KEY, null);
+    if (cfg) {
+      const v = JSON.stringify({ ...cfg, remember: !!remember });
+      if (remember) LS.set(AI_KEY, JSON.parse(v));
+      else
+        try {
+          sessionStorage.setItem(AI_KEY, v);
+        } catch {}
+    }
+    dispatchEvent(new CustomEvent("lyra:ai", { detail: aiConfig() }));
+  }
+  const aiReady = () => {
+    const c = aiConfig();
+    return !!(c && c.endpoint && c.model && (c.apiKey || PROVIDERS[c.provider]?.noKey || c.provider === "custom"));
+  };
+  class NeedsAIError extends Error {}
+  function requireAI() {
+    if (aiReady()) return aiConfig();
+    dispatchEvent(new CustomEvent("lyra:need-ai"));
+    throw new NeedsAIError(
+      "Lyra is running in local mode and needs an AI provider. Click “Connect AI” to sign in with Pollinations or add your own API key.",
+    );
+  }
+
+  function friendlyError(status, detail) {
+    const d = detail && detail.replace(/\s+/g, " ").slice(0, 220);
+    if (status === 429) return "The AI provider is rate-limiting requests. Wait a few seconds and try again.";
+    if (status === 401 || status === 403)
+      return `The AI provider rejected the key${d ? ` (${d})` : ""}. Reconnect in Local mode settings.`;
+    if (status === 402) return "Your AI provider balance or budget is used up. Top up or raise the budget, then try again.";
+    if (status === 404) return `The AI provider couldn't find that model or endpoint${d ? ` (${d})` : ""}. Check the model name in Local mode settings.`;
+    if (status >= 500) return "The AI provider is having trouble right now. Please try again in a moment.";
+    return d ? `AI request failed: ${d}` : `AI request failed (${status}).`;
+  }
+
+  async function llmRequest(messages, { stream = false, signal, maxTokens } = {}) {
+    const cfg = requireAI();
+    const payload = { model: cfg.model, messages, stream };
+    if (maxTokens) payload.max_tokens = maxTokens;
+    let lastErr;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let res;
+      try {
+        res = await realFetch(cfg.endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {}),
+        },
+        body: JSON.stringify(payload),
+        signal,
+      });
+      } catch (e) {
+        if (e.name === "AbortError") throw e;
+        throw new Error(
+          cfg.provider === "ollama"
+            ? "Couldn't reach Ollama. Make sure it's running and started with OLLAMA_ORIGINS set to this site."
+            : "Couldn't reach the AI provider (network or CORS error). Check the endpoint in Local mode settings.",
+        );
+      }
+      if (res.ok) return res;
+      let detail = "";
+      try {
+        detail = (await res.text()).slice(0, 300);
+      } catch {}
+      lastErr = new Error(friendlyError(res.status, detail));
+      if (res.status !== 429 && res.status < 500) break;
+      await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+    }
+    throw lastErr;
+  }
+
+  async function llmText(messages, opts = {}) {
+    const res = await llmRequest(messages, { ...opts, stream: false });
+    const data = await res.json();
+    return (data.choices?.[0]?.message?.content || "").trim();
+  }
+
+  async function* llmStream(messages, opts = {}) {
+    const res = await llmRequest(messages, { ...opts, stream: true });
+    const ct = res.headers.get("content-type") || "";
+    if (!ct.includes("event-stream")) {
+      const data = await res.json();
+      const msg = data.choices?.[0]?.message || {};
+      if (msg.reasoning || msg.reasoning_content) yield { thinking: msg.reasoning || msg.reasoning_content };
+      yield { text: msg.content || "", finish: data.choices?.[0]?.finish_reason };
+      return;
+    }
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    const parse = function* (line) {
+      if (!line.startsWith("data:")) return;
+      const data = line.slice(5).trim();
+      if (!data || data === "[DONE]") return;
+      try {
+        const j = JSON.parse(data);
+        const ch = j.choices?.[0];
+        if (!ch) return;
+        const d = ch.delta || {};
+        const th = d.reasoning || d.reasoning_content;
+        if (th) yield { thinking: th };
+        if (d.content) yield { text: d.content };
+        if (ch.finish_reason) yield { finish: ch.finish_reason };
+      } catch {}
+    };
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true }).replace(/\r\n?/g, "\n");
+      let i;
+      while ((i = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, i);
+        buf = buf.slice(i + 1);
+        yield* parse(line);
+      }
+    }
+    if (buf) yield* parse(buf);
+  }
+
+  // ----------------------------------------------------------- web search
+  async function webSearch(query, signal) {
+    const lang = /[ãõçáéíóúâêô]/i.test(query) ? "pt" : "en";
+    const url =
+      `https://${lang}.wikipedia.org/w/api.php?action=query&format=json&origin=*&generator=search` +
+      `&gsrsearch=${encodeURIComponent(query)}&gsrlimit=5&prop=extracts|info&exintro=1&explaintext=1&exsentences=6&inprop=url`;
+    const r = await realFetch(url, { signal });
+    if (!r.ok) throw new Error("Search failed");
+    const j = await r.json();
+    const pages = Object.values(j.query?.pages || {}).sort((a, b) => (a.index || 0) - (b.index || 0));
+    return pages.map((p) => ({ title: p.title, url: p.fullurl, snippet: (p.extract || "").slice(0, 900) }));
+  }
+
+  // --------------------------------------------------------------- images
+  const IMAGE_RE =
+    /^\s*(please\s+)?(draw|paint|sketch|generate|create|make|render|design|illustrate)\b[^.?!]{0,40}\b(image|picture|photo|drawing|illustration|painting|logo|art|artwork|wallpaper|poster|icon|portrait|render)s?\b/i;
+  function cleanImagePrompt(t) {
+    return t
+      .replace(/^\s*(please\s+)?(can you\s+|could you\s+)?/i, "")
+      .replace(/^(draw|paint|sketch|generate|create|make|render|design|illustrate)\s+(me\s+)?(an?\s+|the\s+)?/i, "")
+      .replace(/^(image|picture|photo|drawing|illustration|painting|artwork|render)\s+(of\s+)?/i, "")
+      .trim() || t;
+  }
+  function aspectFor(t) {
+    if (/\b(16:9|wide|landscape|wallpaper|banner|panorama)\b/i.test(t)) return ["16:9", 1344, 768];
+    if (/\b(9:16|portrait|vertical|phone wallpaper|story|poster)\b/i.test(t)) return ["9:16", 768, 1344];
+    return ["1:1", 1024, 1024];
+  }
+  const blobToDataURL = (blob) =>
+    new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(r.result);
+      r.onerror = () => reject(r.error);
+      r.readAsDataURL(blob);
+    });
+
+  async function generateImage(prompt, w, h, signal) {
+    const cfg = requireAI();
+    if (cfg.provider === "pollinations") {
+      const seed = Math.floor(Math.random() * 1e9);
+      const url = `https://gen.pollinations.ai/image/${encodeURIComponent(prompt)}?model=zimage&width=${w}&height=${h}&seed=${seed}&nologo=true`;
+      const r = await realFetch(url, { headers: { Authorization: `Bearer ${cfg.apiKey}` }, signal });
+      if (!r.ok) throw new Error(friendlyError(r.status, await r.text().catch(() => "")));
+      const blob = await r.blob();
+      if (!blob.type.startsWith("image/")) throw new Error("Image generation failed. Please try again.");
+      return downscaleImage(blob, 1600);
+    }
+    if (cfg.provider === "openai") {
+      const size = w > h ? "1536x1024" : h > w ? "1024x1536" : "1024x1024";
+      const r = await realFetch("https://api.openai.com/v1/images/generations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${cfg.apiKey}` },
+        body: JSON.stringify({ model: "gpt-image-1", prompt, size, n: 1 }),
+        signal,
+      });
+      if (!r.ok) throw new Error(friendlyError(r.status, await r.text().catch(() => "")));
+      const j = await r.json();
+      const b64 = j.data?.[0]?.b64_json;
+      if (b64) return `data:image/png;base64,${b64}`;
+      if (j.data?.[0]?.url) return j.data[0].url;
+      throw new Error("Image generation failed. Please try again.");
+    }
+    throw new Error("Image generation in local mode needs Pollinations or OpenAI. Connect one in Local mode settings.");
+  }
+
+  // --------------------------------------------------------------- memory
+  const REMEMBER_RE = /^\s*(please\s+)?(remember|don'?t forget|note)\s+(that\s+)?(.{3,300})$/i;
+  const FACT_RES = [
+    /\bmy name is ([A-ZÀ-Ý][\p{L}'-]+(?:\s[A-ZÀ-Ý][\p{L}'-]+)?)/u,
+    /\bI(?:'m| am) (?:a|an) ([\p{L} -]{3,40}?)(?:[.,!]|$)/iu,
+    /\bI live in ([\p{L} ,'-]{2,40}?)(?:[.,!]|$)/iu,
+    /\bI(?: really)? (?:love|like|prefer) ([\p{L} ,'-]{3,50}?)(?:[.!]|$)/iu,
+  ];
+  function factsFrom(t) {
+    const out = [];
+    const m0 = t.match(FACT_RES[0]);
+    if (m0) out.push(`Their name is ${m0[1]}`);
+    const m1 = t.match(FACT_RES[1]);
+    if (m1) out.push(`They are a ${m1[1].trim()}`);
+    const m2 = t.match(FACT_RES[2]);
+    if (m2) out.push(`They live in ${m2[1].trim()}`);
+    const m3 = t.match(FACT_RES[3]);
+    if (m3) out.push(`They like ${m3[1].trim()}`);
+    return out.filter((f) => !S.memories.some((m) => m.content.toLowerCase() === f.toLowerCase()));
+  }
+
+  // ---------------------------------------------------------- system prompt
+  function systemPrompt({ conv, preset, tool, clock, sources }) {
+    const st = S.settings || {};
+    const p = conv.project_id ? projById(conv.project_id) : null;
+    const parts = [
+      "You are Lyra, a warm, sharp and genuinely helpful AI assistant. You explain clearly, think carefully, and admit uncertainty instead of guessing.",
+      "Format answers in Markdown. Use headings and lists only when they help. Use fenced code blocks with a language tag for code. Write math with \\( ... \\) inline and \\[ ... \\] for display.",
+      "You are running in Lyra's local mode: you cannot browse the live web unless search results are provided below, and you cannot see images the user attaches (only their filenames).",
+    ];
+    if (clock?.local) parts.push(`The user's local time is ${clock.local}${clock.tz ? ` (${clock.tz})` : ""}.`);
+    if (S.user?.name) parts.push(`The user's name is ${S.user.name}.`);
+    if (st.language && st.language !== "auto") parts.push(`Always reply in ${st.language}.`);
+    else parts.push("Reply in the same language the user writes in.");
+    const length = { concise: "Keep answers short and to the point.", detailed: "Give thorough, detailed answers." }[st.responseLength];
+    if (length) parts.push(length);
+    if (st.tone && st.tone !== "friendly") parts.push(`Use a ${st.tone} tone.`);
+    if (st.aboutMe) parts.push(`About the user: ${st.aboutMe}`);
+    if (st.customInstructions) parts.push(`The user's custom instructions (follow them): ${st.customInstructions}`);
+    if (preset.id === "fast") parts.push("Be fast and concise: answer in as few words as fully solves the request.");
+    if (preset.id === "creative") parts.push("Be imaginative, vivid and original. Offer bold ideas and polished prose.");
+    if (preset.id === "reason" || tool === "think") parts.push("Reason step by step and double-check your work before giving the final answer.");
+    if (tool === "study")
+      parts.push(
+        "Act as a patient tutor. Teach step by step, check understanding with a short question, give hints before full solutions, and end with a 2-3 question mini quiz when it fits.",
+      );
+    if (tool === "run_python")
+      parts.push("The user wants code-based analysis. Write clear Python in a code block and explain the expected output. You cannot execute code in local mode, so say so briefly.");
+    if (st.memoryEnabled !== false) {
+      const mem = S.memories.filter((m) => !m.project_id || m.project_id === conv.project_id).slice(0, 40);
+      if (mem.length) parts.push("Things you remember about the user:\n" + mem.map((m) => `- ${m.content}`).join("\n"));
+    }
+    if (p) {
+      parts.push(`This chat belongs to the project "${p.name}".`);
+      if (p.instructions) parts.push(`Project instructions: ${p.instructions}`);
+      const files = Object.values(S.files).filter((f) => f.project_id === p.id && f.text);
+      let budget = 40000;
+      for (const f of files) {
+        if (budget <= 0) break;
+        const chunk = f.text.slice(0, Math.min(budget, 15000));
+        budget -= chunk.length;
+        parts.push(`Project file "${f.filename}":\n"""\n${chunk}\n"""`);
+      }
+    }
+    if (sources?.length)
+      parts.push(
+        "Search results (cite them inline like [1], [2] when you use them):\n" +
+          sources.map((s, i) => `[${i + 1}] ${s.title} — ${s.url}\n${s.snippet}`).join("\n\n"),
+      );
+    return parts.join("\n\n");
+  }
+
+  function historyFor(msgs) {
+    const out = [];
+    let total = 0;
+    for (let i = msgs.length - 1; i >= 0 && out.length < 40; i--) {
+      const m = msgs[i];
+      if (m.role !== "user" && m.role !== "assistant") continue;
+      let content = m.content || "";
+      if (m.role === "user" && m.meta?.attachments?.length) {
+        for (const a of m.meta.attachments) {
+          const f = S.files[a.id];
+          if (f?.text) content += `\n\n[Attached file "${f.filename}"]\n"""\n${f.text.slice(0, 20000)}\n"""`;
+          else content += `\n\n[Attached ${f?.kind || "file"}: ${a.filename}]`;
+        }
+      }
+      if (m.role === "assistant" && m.meta?.images?.length)
+        content += `\n\n[You generated ${m.meta.images.length} image(s): ${m.meta.images.map((x) => x.prompt).join("; ")}]`;
+      if (!content.trim()) continue;
+      total += content.length;
+      if (total > 90000 && out.length) break;
+      out.unshift({ role: m.role, content });
+    }
+    return out;
+  }
+
+  const NEEDS_FRESH =
+    /\b(latest|news|today|tonight|yesterday|this week|current(ly)?|right now|recent(ly)?|202[4-9]|who (won|is the)|price of|weather|score|release date|look up|search (for|the web))\b/i;
+
+  // ------------------------------------------------------------------ chat
+  function chat(b, signal) {
+    const enc = new TextEncoder();
+    let ctrl;
+    let closed = false;
+    const upstream = new AbortController();
+    const stream = new ReadableStream({
+      start(c) {
+        ctrl = c;
+      },
+      cancel() {
+        closed = true;
+        upstream.abort();
+      },
+    });
+    const send = (ev) => {
+      if (closed) return;
+      try {
+        ctrl.enqueue(enc.encode(`data: ${JSON.stringify(ev)}\n\n`));
+      } catch {}
+    };
+    const finish = () => {
+      if (closed) return;
+      closed = true;
+      try {
+        ctrl.close();
+      } catch {}
+    };
+    let asst = null;
+    signal?.addEventListener("abort", () => {
+      upstream.abort();
+      if (asst) {
+        asst.meta = { ...asst.meta, stopped: true };
+        save();
+      }
+      if (!closed) {
+        closed = true;
+        try {
+          ctrl.error(new DOMException("The user aborted a request.", "AbortError"));
+        } catch {}
+      }
+    });
+
+    (async () => {
+      const t = now();
+      let conv = b.conversation_id ? convById(b.conversation_id) : null;
+      if (!conv) {
+        conv = {
+          id: uid("c"),
+          title: "New chat",
+          project_id: b.project_id || null,
+          pinned: 0,
+          archived: 0,
+          created_at: t,
+          updated_at: t,
+        };
+        S.conversations.unshift(conv);
+      }
+      const msgs = (S.messages[conv.id] ||= []);
+      const preset = presetOf(b.model || S.settings.defaultModel);
+      let userMsg = null;
+      const md = b.mode || "new";
+
+      if (md === "new") {
+        userMsg = {
+          id: uid("m"),
+          role: "user",
+          content: b.content || "",
+          meta: {
+            attachments: (b.file_ids || []).map((id) => publicFile(S.files[id])).filter(Boolean),
+            force_tool: b.force_tool || null,
+          },
+          created_at: t,
+        };
+        msgs.push(userMsg);
+      } else if (md === "edit") {
+        const i = msgs.findIndex((m) => m.id === b.message_id);
+        if (i < 0) throw new Error("Message not found");
+        msgs[i] = { ...msgs[i], content: b.content || "" };
+        msgs.splice(i + 1);
+        userMsg = msgs[i];
+      } else if (md === "regenerate") {
+        const i = msgs.map((m) => m.role).lastIndexOf("user");
+        msgs.splice(i + 1);
+        userMsg = msgs[i] || null;
+      } else if (md === "continue") {
+        for (let i = msgs.length - 1; i >= 0; i--) if (msgs[i].role === "assistant") { asst = msgs[i]; break; }
+      }
+
+      if (!asst) {
+        asst = { id: uid("m"), role: "assistant", content: "", meta: { model: preset.label }, created_at: t };
+        msgs.push(asst);
+      }
+      asst.meta = { ...asst.meta, stopped: false, truncated: false, error: undefined };
+      conv.updated_at = t;
+      save();
+
+      send({
+        type: "start",
+        conversation_id: conv.id,
+        assistant_message_id: asst.id,
+        user_message_id: userMsg?.id,
+        model: preset.label,
+      });
+
+      const lastUser = [...msgs].reverse().find((m) => m.role === "user");
+      if (!aiReady()) {
+        try {
+          requireAI();
+        } catch (e) {
+          asst.meta.error = e.message;
+          send({ type: "error", message: e.message });
+        }
+        if (conv.title === "New chat" && lastUser?.content) {
+          conv.title = lastUser.content.split(/\s+/).slice(0, 6).join(" ").slice(0, 60);
+          send({ type: "title", conversation_id: conv.id, title: conv.title });
+        }
+        send({ type: "done" });
+        save();
+        return finish();
+      }
+      const prompt = (md === "continue" ? "" : lastUser?.content || "").trim();
+      const tool = md === "continue" ? null : userMsg?.meta?.force_tool || lastUser?.meta?.force_tool || null;
+      const st = S.settings || {};
+
+      // Explicit "remember ..." requests and simple personal facts.
+      if (prompt && md !== "continue" && st.memoryEnabled !== false) {
+        const rm = prompt.match(REMEMBER_RE);
+        const facts = rm ? [rm[4].replace(/[.!]+$/, "")] : st.memoryMode === "never" ? [] : factsFrom(prompt);
+        for (const fact of facts) {
+          if (rm || st.memoryMode === "always") {
+            const mem = addMemory(fact, "fact", null);
+            asst.meta.memory_suggestions = [...(asst.meta.memory_suggestions || []), { ...mem, state: "saved" }];
+            send({ type: "memory_saved", memory: mem });
+          } else {
+            const sug = { content: fact, category: "fact" };
+            asst.meta.memory_suggestions = [...(asst.meta.memory_suggestions || []), sug];
+            send({ type: "memory_suggestion", memory: sug });
+          }
+        }
+      }
+
+      // Image generation.
+      const wantsImage = tool === "generate_image" || (!tool && st.toolImage !== false && IMAGE_RE.test(prompt));
+      if (wantsImage && prompt) {
+        const p = cleanImagePrompt(prompt);
+        const [ratio, w, h] = aspectFor(prompt);
+        send({ type: "image_pending", prompt: p, aspect_ratio: ratio });
+        try {
+          const url = await generateImage(p, w, h, upstream.signal);
+          const image = { id: uid("img"), url, prompt: p, aspect_ratio: ratio };
+          asst.meta.images = [...(asst.meta.images || []), image];
+          send({ type: "image", image });
+          const line = `Here's your image: **${p}**. Want me to try a different style, mood or framing?`;
+          asst.content = line;
+          send({ type: "text", text: line });
+        } catch (e) {
+          if (e.name === "AbortError") return;
+          asst.meta.error = e.message;
+          send({ type: "error", message: e.message });
+        }
+        await finalize(conv, msgs, md, prompt);
+        send({ type: "done" });
+        save();
+        return finish();
+      }
+
+      // Web search (Wikipedia, free and CORS-friendly).
+      let sources = null;
+      const wantsSearch =
+        tool === "web_search" || (!tool && prompt && (st.webSearch === "always" || (st.webSearch !== "never" && NEEDS_FRESH.test(prompt))));
+      if (wantsSearch && prompt) {
+        send({ type: "tool_start", name: "web_search", label: "Searching the web", detail: prompt.slice(0, 120) });
+        try {
+          const results = await webSearch(prompt.slice(0, 200), upstream.signal);
+          sources = results;
+          asst.meta.sources = results.map(({ title, url }) => ({ title, url }));
+          asst.meta.tools = [
+            { name: "web_search", label: "Searched Wikipedia", detail: `${results.length} results for “${prompt.slice(0, 60)}”` },
+          ];
+          send({ type: "tool_end", name: "web_search", label: "Searched Wikipedia", detail: `${results.length} results` });
+          if (results.length) send({ type: "sources", sources: asst.meta.sources });
+        } catch (e) {
+          if (e.name === "AbortError") return;
+          send({ type: "tool_end", name: "web_search", label: "Search unavailable", error: e.message });
+        }
+      }
+
+      const messages = [
+        { role: "system", content: systemPrompt({ conv, preset, tool, clock: b.clock, sources }) },
+        ...historyFor(md === "continue" ? msgs : msgs.filter((m) => m !== asst)),
+      ];
+      if (md === "continue") messages.push({ role: "user", content: "Continue exactly where you stopped. Do not repeat anything." });
+
+      try {
+        for await (const chunk of llmStream(messages, { signal: upstream.signal })) {
+          if (chunk.thinking) {
+            asst.meta.thinking = (asst.meta.thinking || "") + chunk.thinking;
+            send({ type: "thinking", text: chunk.thinking });
+          }
+          if (chunk.text) {
+            asst.content += chunk.text;
+            send({ type: "text", text: chunk.text });
+            save();
+          }
+          if (chunk.finish === "length") {
+            asst.meta.truncated = true;
+            send({ type: "truncated" });
+          }
+        }
+        if (!asst.content.trim() && !asst.meta.thinking) {
+          asst.meta.error = "Lyra got an empty answer. Please try again.";
+          send({ type: "error", message: asst.meta.error });
+        }
+      } catch (e) {
+        if (e.name === "AbortError") return;
+        asst.meta.error = e.message || "Connection lost. Please try again.";
+        send({ type: "error", message: asst.meta.error });
+      }
+      await finalize(conv, msgs, md, prompt);
+      send({ type: "done" });
+      save();
+      finish();
+
+      async function finalize(c, list, mdx, firstPrompt) {
+        c.updated_at = now();
+        if (c.title === "New chat" && mdx !== "continue" && firstPrompt) {
+          let title = "";
+          try {
+            title = await Promise.race([
+              llmText(
+                [
+                  {
+                    role: "system",
+                    content: "Write a short title (2 to 6 words) for a chat that starts with the user's message. Reply with the title only, no quotes, no punctuation at the end, same language as the message.",
+                  },
+                  { role: "user", content: firstPrompt.slice(0, 800) },
+                ],
+                { maxTokens: 400 },
+              ),
+              new Promise((r) => setTimeout(() => r(""), 9000)),
+            ]);
+          } catch {}
+          title = (title || "").replace(/^["'#\s*]+|["'.\s*]+$/g, "").split("\n")[0].slice(0, 60);
+          if (!title) title = firstPrompt.split(/\s+/).slice(0, 6).join(" ").slice(0, 60);
+          c.title = title || "New chat";
+          send({ type: "title", conversation_id: c.id, title: c.title });
+        }
+      }
+    })().catch((e) => {
+      if (e && e.name === "AbortError") return;
+      send({ type: "error", message: (e && e.message) || "Something went wrong" });
+      finish();
+    });
+
+    return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+  }
+
+  // ---------------------------------------------------------- parallel mind
+  const PERSPECTIVES = {
+    Inventor: "You are the Inventor. Propose the most original, ambitious approach. Think laterally and suggest ideas others would miss.",
+    Analyst: "You are the Analyst. Break the problem down rigorously, quantify where possible, compare options and state assumptions explicitly.",
+    Builder: "You are the Builder. Give the most practical, concrete, step-by-step plan someone could start on today, with tools and order of work.",
+  };
+  async function parallelMind(b, signal) {
+    const prompt = String(b.prompt || "").trim();
+    if (!prompt) fail("Write a prompt first");
+    const st = S.settings || {};
+    const lang = st.language && st.language !== "auto" ? ` Reply in ${st.language}.` : " Reply in the language of the prompt.";
+    const names = Object.keys(PERSPECTIVES);
+    const drafts = await Promise.all(
+      names.map(async (name) => {
+        try {
+          const textOut = await llmText(
+            [
+              { role: "system", content: PERSPECTIVES[name] + " Be focused: at most ~250 words, Markdown." + lang },
+              { role: "user", content: prompt },
+            ],
+            { signal },
+          );
+          return { perspective: name, text: textOut };
+        } catch (e) {
+          if (e.name === "AbortError") throw e;
+          return { perspective: name, text: "", error: e.message };
+        }
+      }),
+    );
+    const usable = drafts.filter((d) => d.text);
+    if (!usable.length) fail(drafts[0]?.error || "No perspective could answer. Please try again.", 502);
+    const draftBlock = usable.map((d) => `### ${d.perspective}\n${d.text}`).join("\n\n");
+    const critique = await llmText(
+      [
+        {
+          role: "system",
+          content:
+            "You are the Critic. Compare the drafts below. Point out weaknesses, hidden assumptions, risks and where they disagree. Be specific and brief (bullets, max ~200 words)." + lang,
+        },
+        { role: "user", content: `Problem:\n${prompt}\n\nDrafts:\n${draftBlock}` },
+      ],
+      { signal },
+    ).catch(() => "");
+    const result = await llmText(
+      [
+        {
+          role: "system",
+          content:
+            "You are the Synthesizer. Using the drafts and the critique, write the single best answer to the problem. Combine the strongest ideas, fix the weaknesses the critic found, and end with a short 'Open questions' section listing any unresolved disagreements or uncertainty. Use Markdown." + lang,
+        },
+        { role: "user", content: `Problem:\n${prompt}\n\nDrafts:\n${draftBlock}\n\nCritique:\n${critique || "(none)"}` },
+      ],
+      { signal },
+    );
+    return { result, drafts, critique };
+  }
+
+  // ------------------------------------------------------ Pollinations sign-in
+  // OAuth 2.1 authorization-code flow with PKCE, run entirely in the browser.
+  const OAUTH_KEY = "lyra.oauth";
+  const b64url = (bytes) =>
+    btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const redirectUri = () => location.origin + location.pathname;
+
+  async function connectPollinations(remember) {
+    const verifier = b64url(crypto.getRandomValues(new Uint8Array(48)));
+    const challenge = b64url(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
+    const state = b64url(crypto.getRandomValues(new Uint8Array(16)));
+    sessionStorage.setItem(OAUTH_KEY, JSON.stringify({ verifier, state, remember: !!remember, hash: location.hash }));
+    const q = new URLSearchParams({
+      response_type: "code",
+      redirect_uri: redirectUri(),
+      scope: "profile",
+      models: "text,image",
+      budget: "5",
+      state,
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+    });
+    location.href = `https://enter.pollinations.ai/authorize?${q}`;
+  }
+
+  let oauthNotice = null;
+  (function handleOAuthReturn() {
+    const qs = new URLSearchParams(location.search);
+    // Legacy fragment flow: #api_key=sk_...
+    if (/(^#|&)api_key=/.test(location.hash)) {
+      const h = new URLSearchParams(location.hash.slice(1));
+      const key = h.get("api_key");
+      if (key) {
+        const prov = PROVIDERS.pollinations;
+        setAIConfig({ provider: "pollinations", endpoint: prov.endpoint, model: prov.model, apiKey: key }, false);
+        oauthNotice = { ok: true, text: "Connected to Pollinations." };
+      }
+      history.replaceState(null, "", location.pathname + location.search + "#/");
+    }
+    if (!qs.has("code") && !qs.has("error")) return;
+    let saved = null;
+    try {
+      saved = JSON.parse(sessionStorage.getItem(OAUTH_KEY) || "null");
+    } catch {}
+    sessionStorage.removeItem(OAUTH_KEY);
+    const code = qs.get("code");
+    const state = qs.get("state");
+    const err = qs.get("error");
+    history.replaceState(null, "", location.pathname + (saved?.hash || "#/"));
+    if (err) {
+      oauthNotice = { ok: false, text: err === "access_denied" ? "Pollinations sign-in was cancelled." : `Pollinations sign-in failed: ${err}` };
+      return;
+    }
+    if (!saved || saved.state !== state) {
+      oauthNotice = { ok: false, text: "Pollinations sign-in expired. Please try again." };
+      return;
+    }
+    oauthNotice = { ok: true, text: "Finishing Pollinations sign-in…", pending: true };
+    realFetch("https://enter.pollinations.ai/api/oauth/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "authorization_code", code, redirect_uri: redirectUri(), code_verifier: saved.verifier }),
+    })
+      .then(async (r) => {
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok || !j.access_token) throw new Error(j.error_description || j.error || `HTTP ${r.status}`);
+        const prov = PROVIDERS.pollinations;
+        setAIConfig({ provider: "pollinations", endpoint: prov.endpoint, model: prov.model, apiKey: j.access_token }, saved.remember);
+        oauthNotice = { ok: true, text: "Connected to Pollinations. You're ready to chat." };
+        try {
+          const u = await realFetch("https://enter.pollinations.ai/api/oauth/userinfo", {
+            headers: { Authorization: `Bearer ${j.access_token}` },
+          }).then((x) => x.json());
+          await ensureLoaded();
+          const name = u.name || u.preferred_username;
+          if (name && !S.user.name) {
+            S.user = { ...S.user, name };
+            save();
+          }
+          const c = aiConfig();
+          if (c) setAIConfig({ ...c, account: u.preferred_username || u.name || "" }, saved.remember);
+        } catch {}
+      })
+      .catch((e) => {
+        oauthNotice = { ok: false, text: `Pollinations sign-in failed: ${e.message}` };
+      })
+      .finally(() => dispatchEvent(new CustomEvent("lyra:ai", { detail: aiConfig() })));
+  })();
+
+  async function listModels(cfg) {
+    const url = cfg.endpoint.replace(/\/chat\/completions\/?$/, "/models");
+    const r = await realFetch(url, { headers: cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {} });
+    if (!r.ok) throw new Error(friendlyError(r.status, await r.text().catch(() => "")));
+    const j = await r.json();
+    return (j.data || j.models || j || []).map((m) => (typeof m === "string" ? m : m.id || m.name)).filter(Boolean).sort();
+  }
+
+  async function testAI(cfg) {
+    const r = await realFetch(cfg.endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {}) },
+      body: JSON.stringify({ model: cfg.model, messages: [{ role: "user", content: "Reply with: OK" }], max_tokens: 400 }),
+    });
+    if (!r.ok) throw new Error(friendlyError(r.status, await r.text().catch(() => "")));
+    return true;
+  }
+
+  // ------------------------------------------------------------ public API
+  window.__LYRA_LOCAL__ = {
+    get mode() {
+      return mode;
+    },
+    detectMode,
+    PROVIDERS,
+    aiConfig,
+    aiReady,
+    setAIConfig,
+    connectPollinations,
+    listModels,
+    testAI,
+    get oauthNotice() {
+      return oauthNotice;
+    },
+    forceMode(m) {
+      LS.set("lyra.mode", m === "local" || m === "server" ? m : null);
+      location.reload();
+    },
+    setServer(url) {
+      LS.set("lyra.apiBase", url || null);
+      LS.set("lyra.mode", null);
+      location.reload();
+    },
+    stats: async () => (await ensureLoaded(), stats()),
+    backup: async () => (await ensureLoaded(), S),
+    async restore(data) {
+      if (!data || !Array.isArray(data.conversations)) throw new Error("That file isn't a Lyra backup.");
+      S = { ...freshState(), ...data };
+      await save(true);
+    },
+    async reset() {
+      S = freshState();
+      await save(true);
+    },
+  };
+
+  detectMode();
+})();
