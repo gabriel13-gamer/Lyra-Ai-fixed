@@ -11,7 +11,13 @@
 (() => {
   "use strict";
   const cfg = (window.LYRA_CONFIG && window.LYRA_CONFIG.api) || {};
-  const BASE = String(cfg.baseUrl || "").trim().replace(/\/+$/, "");
+  // A URL saved on this device wins, so the code service can be switched on
+  // without editing files.
+  let saved = "";
+  try {
+    saved = localStorage.getItem("lyra.codesUrl") || "";
+  } catch {}
+  const BASE = String(cfg.baseUrl || saved || "").trim().replace(/\/+$/, "");
   if (!BASE) return;
 
   const TOKEN_KEY = "lyra.authToken";
