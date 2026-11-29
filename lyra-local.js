@@ -990,9 +990,47 @@
       return `The AI provider rejected the key${d ? ` (${d})` : ""}. Check it in Settings and try again.`;
     if (status === 402) return "Your AI provider balance or budget is used up. Top up or raise the budget, then try again.";
     if (status === 404) return `The AI provider couldn't find that model or endpoint${d ? ` (${d})` : ""}. Please try again.`;
+    if (/request too large|input tokens per minute|ITPM|too many tokens/i.test(detail || ""))
+      return "That message plus the chat history was longer than the fast engine allows in one minute. Lyra trimmed the history and retried — send it again if the reply is missing.";
     if (status === 400 && /model/i.test(d)) return `That model isn't available right now${d ? ` (${d})` : ""}. Pick another model and try again.`;
     if (status >= 500) return "The AI provider is having trouble right now. Please try again in a moment.";
     return d ? `AI request failed: ${d}` : `AI request failed (${status}).`;
+  }
+
+  // ------------------------------------------------------- request size budget
+  // Keyed providers cap input tokens per minute (Groq allows 7,000), and every
+  // message re-sends the thread. These helpers keep a single request small and
+  // keep the running total for the minute in view.
+  const TOK = (v) => Math.ceil(String(v || "").length / 4);
+  const tokensOf = (list) => list.reduce((n, m) => n + TOK(m.content) + 4, 0);
+
+  function fitToBudget(list, max) {
+    const out = list.map((m) => ({ ...m }));
+    if (!out.length) return out;
+    const sys = out[0];
+    const sysCap = Math.floor(max * 0.5);
+    if (TOK(sys.content) > sysCap) {
+      sys.content = sys.content.slice(0, sysCap * 4) + "\n\n[Reference material was trimmed to fit the model.]";
+    }
+    while (tokensOf(out) > max && out.length > 2) out.splice(1, 1);
+    if (tokensOf(out) > max && out.length === 2) {
+      const last = out[1];
+      const room = Math.max(500, max - TOK(sys.content) - 30) * 4;
+      if (last.content.length > room)
+        last.content = "[Earlier part of this message was trimmed to fit the model.]\n\n" + last.content.slice(-room);
+    }
+    return out;
+  }
+
+  const tpmWindow = [];
+  function tpmUsed() {
+    const cut = Date.now() - 60000;
+    while (tpmWindow.length && tpmWindow[0].at < cut) tpmWindow.shift();
+    return tpmWindow.reduce((n, x) => n + x.tokens, 0);
+  }
+  const TPM_LIMIT = 7000;
+  function noteTokens(tokens) {
+    tpmWindow.push({ at: Date.now(), tokens: Math.max(0, tokens) });
   }
 
   // The free tier allows one request at a time per visitor, so requests are queued.
@@ -1036,7 +1074,7 @@
       ];
       // The shared key has a small per-minute allowance, so it quiets down after
       // busy stretches. Wait it out on the free engines instead of showing an error.
-      const cooling = Date.now() < (LS.get("lyra.groqCool", 0) || 0);
+      const cooling = Date.now() < (LS.get("lyra.groqCool", 0) || 0) || tpmUsed() > TPM_LIMIT - 3500;
       if (cooling) return { ...side[0], hedge: [side[1], first, ...alts], hedgeDelay: 2500 };
       return { ...first, hedge: [...alts, ...side], hedgeDelay: 3000 };
     }
@@ -1139,6 +1177,7 @@
         }
         if (res.ok) {
           if (cfg.provider === "free") LS.set("lyra.freeCool", Date.now() + 45000);
+          if (cfg.builtin) noteTokens(TOK(JSON.stringify(payload.messages)) + Math.min(1500, payload.max_tokens || 0));
           const ct = res.headers.get("content-type") || "";
           // The free tier sometimes answers 200 with a plain-text "limit reached" notice.
           if (!ct.includes("json") && !ct.includes("event-stream")) {
@@ -1159,6 +1198,15 @@
         try {
           detail = (await res.text()).slice(0, 300);
         } catch {}
+        const tooLarge = res.status === 413 || /request too large|input tokens per minute|ITPM|too many tokens/i.test(detail);
+        if (tooLarge) {
+          LS.set("lyra.groqCool", Date.now() + 45000);
+          if (!cfg.noShrink && messages.length > 1) {
+            const smaller = fitToBudget(messages, 1600);
+            if (JSON.stringify(smaller) !== JSON.stringify(messages))
+              return llmRequest(smaller, { stream, signal, maxTokens, onWait, cfg: { ...cfg, noShrink: true, hedge: null, fallback: null } });
+          }
+        }
         const freeLimit = /FREE_LIMIT|free token allowance|limit reached/i.test(detail);
         if (freeLimit && cfg.provider === "free") LS.set("lyra.freeCool", Date.now() + (waitFor(detail) || 45) * 1000);
         lastErr = new Error(freeLimit ? "Lyra's free engines are at their limit for a moment. Please try again in a few seconds." : friendlyError(res.status, detail));
@@ -1710,12 +1758,15 @@
         }
       }
 
-      const messages = [
+      let messages = [
         { role: "system", content: systemPrompt({ conv, preset, tool, clock: b.clock, sources }) },
         // A shared key has a per-minute token allowance, so long chats send only
         // the recent part; a personal key can afford the whole thread.
-        ...historyFor(md === "continue" ? msgs : msgs.filter((m) => m !== asst), cfg && cfg.builtin ? (cfg.code ? 32000 : 20000) : 90000),
+        ...historyFor(md === "continue" ? msgs : msgs.filter((m) => m !== asst), cfg && cfg.builtin ? (cfg.code ? 22000 : 14000) : 90000),
       ];
+      // Hard ceiling on a single request, measured in tokens rather than
+      // characters, because that is what the provider actually counts.
+      if (cfg && cfg.builtin) messages = fitToBudget(messages, cfg.code ? 4200 : 3600);
       if (md === "continue") messages.push({ role: "user", content: "Continue exactly where you stopped. Do not repeat anything." });
 
       try {
