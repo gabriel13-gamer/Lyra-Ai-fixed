@@ -46,7 +46,47 @@
     }
   }
 
+  // Apps Script web apps send no CORS headers, so that transport speaks JSONP
+  // (a <script> tag) instead of fetch. Same actions, same answers.
+  const JSONP = cfg.transport === "jsonp" || /script\.google\.com/.test(BASE);
+  const ACTIONS = {
+    "/api/salt": "salt",
+    "/api/register": "register",
+    "/api/verify": "verify",
+    "/api/resend": "resend",
+    "/api/login": "login",
+    "/api/reset/request": "reset",
+    "/api/reset/check": "resetCheck",
+    "/api/reset/confirm": "resetConfirm",
+    "/api/password": "password",
+    "/api/delete": "delete",
+  };
+
+  function jsonp(action, body) {
+    return new Promise((resolve, reject) => {
+      if (!action) return reject(new ApiError("That step isn't available on this service.", 501));
+      const name = `lyraCb${Math.random().toString(36).slice(2, 10)}`;
+      const url = new URL(BASE);
+      url.searchParams.set("action", action);
+      url.searchParams.set("callback", name);
+      Object.entries(body || {}).forEach(([k, v]) => v != null && url.searchParams.set(k, String(v)));
+      const tag = document.createElement("script");
+      const done = (fn) => () => {
+        clearTimeout(timer);
+        delete window[name];
+        tag.remove();
+        fn();
+      };
+      const timer = setTimeout(() => done(() => reject(new ApiError("Lyra's code service took too long to answer. Try again.", 0)))(), 25000);
+      window[name] = (data) => done(() => (data && data.error ? reject(new ApiError(data.error, data.code || 400)) : resolve(data || {})))();
+      tag.src = url.toString();
+      tag.onerror = done(() => reject(new ApiError("Lyra's code service can't be reached right now.", 0)));
+      document.head.appendChild(tag);
+    });
+  }
+
   async function api(path, body, { auth = false, method = "POST" } = {}) {
+    if (JSONP) return jsonp(ACTIONS[path], body);
     let res;
     try {
       res = await fetch(BASE + path, {
@@ -124,7 +164,7 @@
       const currentSalt = await saltFor(me.email);
       const salt = newSalt();
       const hash = await hashPw(newPw, salt);
-      await api("/api/password", { currentHash: await hashPw(oldPw, currentSalt), salt, hash }, { auth: true });
+      await api("/api/password", { email: me.email, currentHash: await hashPw(oldPw, currentSalt), salt, hash }, { auth: true });
       await store.accounts.adopt({ ...me, salt, hash });
       return true;
     };
@@ -134,7 +174,7 @@
       const me = store.accounts.current();
       if (!me) throw new ApiError("Sign in first.", 401);
       const currentSalt = await saltFor(me.email);
-      await api("/api/delete", { currentHash: await hashPw(pw, currentSalt) }, { auth: true });
+      await api("/api/delete", { email: me.email, currentHash: await hashPw(pw, currentSalt) }, { auth: true });
       setToken("");
       return localDelete.call(acc, pw);
     };
@@ -211,7 +251,7 @@
   // Keep the signed-in account in step when the tab regains focus (another device
   // may have changed it). Failures are ignored: offline use still works.
   addEventListener("focus", async () => {
-    if (!getToken()) return;
+    if (JSONP || !getToken()) return;
     try {
       const { user } = await api("/api/me", null, { auth: true, method: "GET" });
       const me = localStore()?.accounts?.current();
@@ -221,10 +261,12 @@
     } catch {}
   });
 
-  window.LYRA_REMOTE = { base: BASE, token: getToken, signOut: async () => {
-    try {
-      await api("/api/logout", {}, { auth: true });
-    } catch {}
+  window.LYRA_REMOTE = { base: BASE, transport: JSONP ? "jsonp" : "rest", token: getToken, signOut: async () => {
+    if (!JSONP) {
+      try {
+        await api("/api/logout", {}, { auth: true });
+      } catch {}
+    }
     setToken("");
   } };
 })();

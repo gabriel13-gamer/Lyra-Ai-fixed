@@ -81,10 +81,17 @@ async function register({ name, email, salt, hash }, env, ip) {
   const existing = await env.DB.prepare("SELECT id, pending FROM accounts WHERE email = ?1").bind(e).first();
   if (existing && !existing.pending) throw fail("There's already a Lyra account with that email. Sign in instead.", 409);
 
-  const id = existing?.id || `u_${rand(12)}`;
+  // An unconfirmed sign-up only gets a fresh code; the password already chosen
+  // stays, so nobody can replace it just by knowing the address.
+  if (existing && existing.pending) {
+    const code = await issueCode(e, "verify", env, ip);
+    await sendCode(env, { to: e, name: n, code, purpose: "verify" });
+    return { pending: true, email: e, sent: true };
+  }
+
+  const id = `u_${rand(12)}`;
   await env.DB.prepare(
-    "INSERT INTO accounts (id, name, email, salt, hash, pending, created_at) VALUES (?1,?2,?3,?4,?5,1,?6) " +
-      "ON CONFLICT(email) DO UPDATE SET name=?2, salt=?4, hash=?5, pending=1"
+    "INSERT INTO accounts (id, name, email, salt, hash, pending, created_at) VALUES (?1,?2,?3,?4,?5,1,?6)"
   ).bind(id, n, e, salt, hash, Date.now()).run();
 
   const code = await issueCode(e, "verify", env, ip);

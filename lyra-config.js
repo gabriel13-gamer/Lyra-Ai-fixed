@@ -69,5 +69,8 @@ window.LYRA_CONFIG = {
    */
   api: {
     baseUrl: "",
+    // "jsonp" for a Google Apps Script web app (see server/GMAIL-SETUP.md),
+    // "rest" for the Cloudflare service in server/ (leave unset for that).
+    transport: "jsonp",
   },
 };
