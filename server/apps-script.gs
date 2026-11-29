@@ -12,7 +12,8 @@
 var CODE_TTL_MS = 15 * 60 * 1000;
 var RESEND_COOLDOWN_MS = 30 * 1000;
 var MAX_ATTEMPTS = 5;
-var MAX_CODES_PER_HOUR = 20;
+var MAX_CODES_PER_EMAIL_HOUR = 6;
+var MAX_CODES_PER_HOUR = 40;
 var SENDER_NAME = 'Lyra';
 
 // ------------------------------------------------------------------- entry points
@@ -192,6 +193,8 @@ function deleteAccount(p) {
   props().deleteProperty('a:' + email);
   props().deleteProperty('c:' + email + ':verify');
   props().deleteProperty('c:' + email + ':reset');
+  var all = props().getProperties();
+  for (var k in all) if (k.indexOf('t:' + email + ':') === 0) props().deleteProperty(k);
   return { ok: true };
 }
 
@@ -216,10 +219,19 @@ function issueCode(email, purpose, now, ip) {
     var last = JSON.parse(lastRaw);
     if (now - last.at < RESEND_COOLDOWN_MS) throw new Error('A code was just sent. Wait a few seconds before asking for a new one.');
   }
-  var bucket = 't:' + (ip || 'unknown') + ':' + Math.floor(now / 3600000);
-  var hits = Number(props().getProperty(bucket) || 0) + 1;
-  props().setProperty(bucket, String(hits));
-  if (hits > MAX_CODES_PER_HOUR) throw new Error('Too many codes requested from this connection. Try again later.');
+  // A web app never sees the visitor's IP, so limits are per address (and a
+  // loose global ceiling as a last resort) instead of per connection.
+  var hour = Math.floor(now / 3600000);
+  var mine = 't:' + email + ':' + hour;
+  var mineHits = Number(props().getProperty(mine) || 0) + 1;
+  props().setProperty(mine, String(mineHits));
+  if (mineHits > MAX_CODES_PER_EMAIL_HOUR) throw new Error('Too many codes for this email. Try again in an hour.');
+
+  var all = 'T:' + hour;
+  var allHits = Number(props().getProperty(all) || 0) + 1;
+  props().setProperty(all, String(allHits));
+  if (allHits > MAX_CODES_PER_HOUR) throw new Error('Lyra is sending a lot of codes right now. Try again in a few minutes.');
+  pruneCounters(hour);
 
   var code = pad6(Math.floor(Math.random() * 1000000));
   props().setProperty(
@@ -227,6 +239,18 @@ function issueCode(email, purpose, now, ip) {
     JSON.stringify({ hash: sha256(code), exp: now + CODE_TTL_MS, tries: 0, at: now })
   );
   return code;
+}
+
+// Old hourly counters would pile up in script storage forever; sweep them now
+// and then, cheaply.
+function pruneCounters(hour) {
+  if (Math.random() > 0.08) return;
+  var all = props().getProperties();
+  for (var k in all) {
+    if (k.charAt(0) !== 't' && k.charAt(0) !== 'T') continue;
+    var h = Number(k.slice(k.lastIndexOf(':') + 1));
+    if (h && h < hour - 1) props().deleteProperty(k);
+  }
 }
 
 function consumeCode(email, purpose, code, now) {

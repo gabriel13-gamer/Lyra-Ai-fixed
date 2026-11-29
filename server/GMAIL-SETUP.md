@@ -45,8 +45,9 @@ Open the URL in a browser with `?action=ping` on the end — it should answer
 
 ## Good to know
 
-- Free Gmail sends up to ~500 emails a day; the script also allows 20 codes an hour
-  per visitor and 30 seconds between codes for the same address.
+- A free @gmail.com account sends up to ~100 emails a day (Google Workspace: ~1,500);
+  the script also allows 6 codes an hour per address, 40 an hour overall, and
+  30 seconds between codes for the same address.
 - Codes live in the script's own storage: 15 minutes, 5 tries, one use.
 - Passwords are never sent to Google — the browser sends only a PBKDF2 hash.
 - If you change the code later, **Deploy → Manage deployments → Edit → Deploy**

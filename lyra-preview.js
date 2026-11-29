@@ -13,8 +13,6 @@
   const T = (en, p) => (pt() ? p : en);
 
   const RUNNABLE = /^(html|htm|xhtml|xml|svg|css|scss|less|js|javascript|jsx|mjs|ts|typescript|tsx|vue|svelte)$/i;
-  const TEXTY = /^(html|htm|xhtml|xml|svg|css|scss|less|js|javascript|mjs|jsx|ts|typescript|tsx)$/i;
-  const seen = new WeakSet();
 
   const css = `
   .lp-btn{border-radius:8px;padding:5px 9px;font-size:11px;font-weight:600;line-height:1;display:inline-flex;align-items:center;gap:5px;
@@ -194,49 +192,67 @@ ${userJs}
     return (label?.textContent || "").trim().toLowerCase();
   }
 
-  function enhance(block) {
-    if (seen.has(block)) return;
+  // Some replies come back as ```html but many arrive as a bare fence. Sniff
+  // the first tag so a real page still gets a preview button.
+  const DOC = /^\s*(?:<!--[\s\S]*?-->\s*)*(?:<!doctype|<html|<head|<body|<div|<section|<main|<article|<header|<footer|<nav|<svg|<style|<canvas|<form|<table|<button|<h[1-6]|<p[\s>]|<ul|<ol|<a[\s>]|<img[\s>])/i;
+
+  // Which language label should the preview use? "" means "don't offer one".
+  function previewLang(block) {
     const lang = langOf(block);
-    if (!RUNNABLE.test(lang)) return;
-    // Plain-looking code (prose) shouldn't get a button.
-    if (!codeOf(block).trim()) return;
-    seen.add(block);
-    const group = block.firstElementChild?.lastElementChild;
-    if (!group || !group.querySelector("button")) return;
+    if (RUNNABLE.test(lang)) return lang;
+    const code = codeOf(block);
+    if (!code.trim() || !DOC.test(code)) return "";
+    return /^\s*<svg/i.test(code) ? "svg" : "html";
+  }
+
+  function makeButton(lang) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "lp-btn";
     btn.setAttribute("data-testid", "button-code-preview");
     btn.setAttribute("aria-label", T("Preview this code", "Pré-visualizar este código"));
+    btn.title = T("Preview this code", "Pré-visualizar este código");
     btn.innerHTML = `${EYE}<span>${T("Preview", "Ver")}</span>`;
     btn.onclick = (e) => {
       e.preventDefault();
       e.stopPropagation();
-      opener(lang, () => codeOf(block));
+      opener(previewLang(btn.closest('[data-testid="code-block"]')) || lang, () => codeOf(btn.closest('[data-testid="code-block"]')));
     };
-    group.appendChild(btn);
+    return btn;
   }
 
-  // React re-renders the header while a reply streams, so keep our button parked
-  // immediately after Copy instead of trusting the first insertion position.
-  function place(block) {
-    const btn = block.querySelector('[data-testid="button-code-preview"]');
-    if (!btn) return;
-    const group = block.firstElementChild?.lastElementChild;
+  // React wipes the header buttons on every re-render (and it re-renders on
+  // every streamed token), so this has to be able to put the button back
+  // instead of remembering "already done" forever.
+  function enhance(block) {
+    const lang = previewLang(block);
+    if (!lang) return;
+    const head = block.firstElementChild;
+    const group = head && head.lastElementChild;
     if (!group) return;
-    const copy = [...group.querySelectorAll("button")].find((x) => /copy/i.test(x.getAttribute("aria-label") || x.getAttribute("data-testid") || ""));
-    if (!copy) return;
-    if (btn.previousElementSibling !== copy) copy.after(btn);
+    const copy = [...group.querySelectorAll("button")].find((x) =>
+      /copy/i.test(x.getAttribute("aria-label") || x.getAttribute("data-testid") || "")
+    );
+    let btn = group.querySelector('[data-testid="button-code-preview"]');
+    if (!btn) {
+      btn = makeButton(lang);
+      if (copy) copy.after(btn);
+      else group.appendChild(btn);
+      return;
+    }
+    // Keep it parked right after Copy, and keep the label in sync with the
+    // language that is actually on screen.
+    if (copy && btn.previousElementSibling !== copy) copy.after(btn);
+    if (!btn.querySelector("span")) btn.appendChild(document.createElement("span"));
   }
 
   function scan() {
-    document.querySelectorAll('[data-testid="code-block"]').forEach((block) => {
-      enhance(block);
-      place(block);
-    });
+    document.querySelectorAll('[data-testid="code-block"]').forEach(enhance);
   }
 
-  new MutationObserver(scan).observe(document.documentElement, { childList: true, subtree: true });
+  new MutationObserver(scan).observe(document.documentElement, { childList: true, subtree: true, characterData: true });
   scan();
+  // A last pass after first paint, for blocks that were still streaming in.
+  addEventListener("load", () => setTimeout(scan, 300));
   window.__LYRA_PREVIEW__ = { open: opener, scan };
 })();
