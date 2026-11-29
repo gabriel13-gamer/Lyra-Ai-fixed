@@ -20,7 +20,7 @@
   if (window.__LYRA_LOCAL__) return;
 
   // Make sure visitors always run the newest Lyra: if the published version changed, reload once.
-  const LYRA_VERSION = "10";
+  const LYRA_VERSION = "11";
   if (/^https?:$/.test(location.protocol))
     fetch("./version.json?t=" + Date.now(), { cache: "no-store" })
       .then((r) => (r.ok ? r.json() : null))
