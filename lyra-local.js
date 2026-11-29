@@ -20,7 +20,7 @@
   if (window.__LYRA_LOCAL__) return;
 
   // Make sure visitors always run the newest Lyra: if the published version changed, reload once.
-  const LYRA_VERSION = "7";
+  const LYRA_VERSION = "8";
   if (/^https?:$/.test(location.protocol))
     fetch("./version.json?t=" + Date.now(), { cache: "no-store" })
       .then((r) => (r.ok ? r.json() : null))
@@ -980,7 +980,7 @@
   // The free tier allows one request at a time per visitor, so requests are queued.
   let llmQueue = Promise.resolve();
   const waitFor = (sec) => {
-    const m = String(sec || "").match(/(?:wait|retry after|try again in)\s*(\d+)\s*s/i);
+    const m = String(sec || "").match(/(?:wait|retry after|retry in|try again in)\s*(\d+)\s*s/i);
     return m ? Math.min(60, +m[1]) : 0;
   };
   const sleep = (ms, signal) =>
@@ -1012,12 +1012,11 @@
         const ac = new AbortController();
         ctrls.push(ac);
         pending++;
-        const first = i === 1;
         const onWait = (sec) => {
           if (!settled && pending < 2) launch();
           if (i >= list.length) opts.onWait?.(sec);
         };
-        llmRequest(messages, { ...opts, onWait, signal: ac.signal, onFallback: null, cfg: { ...c, fallback: null, hedge: null, noRetry: !first } }).then(
+        llmRequest(messages, { ...opts, onWait, signal: ac.signal, onFallback: null, cfg: { ...c, fallback: null, hedge: null, noRetry: c.provider !== "free" } }).then(
           (r) => {
             if (settled) return ac.abort();
             ctrls.forEach((x) => x !== ac && x.abort());
@@ -1043,7 +1042,8 @@
   async function llmRequest(messages, { stream = false, signal, maxTokens, onWait, onFallback: opts_onFallback, cfg: cfgIn } = {}) {
     const cfg = cfgIn || { ...PROVIDERS.free, provider: "free" };
     if (cfg.hedge?.length) return hedged(messages, { stream, signal, maxTokens, onWait }, [cfg, ...cfg.hedge], cfg.hedgeDelay || 3500);
-    const payload = { model: cfg.model, messages, stream };
+    // Pollinations' free tier streams very slowly when busy, but answers a normal request in seconds.
+    const payload = { model: cfg.model, messages, stream: cfg.provider === "free" ? false : stream };
     if (maxTokens) payload.max_tokens = maxTokens;
     if (cfg.provider === "free") payload.referrer = "lyra-ai";
     const run = async () => {
@@ -1071,6 +1071,7 @@
           continue;
         }
         if (res.ok) {
+          if (cfg.provider === "free") LS.set("lyra.freeCool", Date.now() + 45000);
           const ct = res.headers.get("content-type") || "";
           // The free tier sometimes answers 200 with a plain-text "limit reached" notice.
           if (!ct.includes("json") && !ct.includes("event-stream")) {
@@ -1091,11 +1092,13 @@
         try {
           detail = (await res.text()).slice(0, 300);
         } catch {}
-        lastErr = new Error(friendlyError(res.status, detail));
-        lastErr.status = res.status;
+        const freeLimit = /FREE_LIMIT|free token allowance|limit reached/i.test(detail);
+        if (freeLimit && cfg.provider === "free") LS.set("lyra.freeCool", Date.now() + (waitFor(detail) || 45) * 1000);
+        lastErr = new Error(freeLimit ? "Lyra's free engines are at their limit for a moment. Please try again in a few seconds." : friendlyError(res.status, detail));
+        lastErr.status = freeLimit ? 429 : res.status;
         if (cfg.fallback || cfg.noRetry) break;
-        if (res.status !== 429 && res.status < 500) break;
-        const wait = waitFor(detail) || 4 * (attempt + 1);
+        if (!freeLimit && res.status !== 429 && res.status < 500) break;
+        const wait = Math.min(50, waitFor(detail) || 4 * (attempt + 1));
         onWait?.(wait);
         await sleep(wait * 1000, signal);
       }
@@ -1547,7 +1550,11 @@
       if (!preset.model && cfg.provider === "free") {
         const engine = (m) => ({ ...PROVIDERS.llm7, provider: "llm7", model: m });
         const codey = preset.id === "code" || /```|\b(code|function|bug|error|debug|python|javascript|typescript|java|c\+\+|html|css|sql|react|regex|api|script|código|programa)\b/i.test(lastUser?.content || "");
-        cfg = { ...cfg, hedge: codey ? [engine("codestral-latest"), engine("gpt-oss:20b")] : [engine("gpt-oss:20b"), engine("mistral-Nemo-Instruct-2407")], hedgeDelay: preset.id === "fast" ? 2500 : 3500 };
+        const others = codey ? [engine("codestral-latest"), engine("gpt-oss:20b")] : [engine("gpt-oss:20b"), engine("mistral-Nemo-Instruct-2407")];
+        // Pollinations' free tier allows one reply every 45 seconds, so while it cools down, start with the other engines.
+        const cooling = Date.now() < (LS.get("lyra.freeCool", 0) || 0);
+        const list = cooling ? [...others, cfg] : [cfg, ...others];
+        cfg = { ...list[0], hedge: list.slice(1), hedgeDelay: cooling ? 2500 : 5000 };
       }
       const tool = md === "continue" ? null : userMsg?.meta?.force_tool || lastUser?.meta?.force_tool || null;
       const st = S.settings || {};
