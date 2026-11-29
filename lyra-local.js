@@ -19,6 +19,19 @@
   "use strict";
   if (window.__LYRA_LOCAL__) return;
 
+  // Make sure visitors always run the newest Lyra: if the published version changed, reload once.
+  const LYRA_VERSION = "5";
+  if (/^https?:$/.test(location.protocol))
+    fetch("./version.json?t=" + Date.now(), { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => {
+        if (!j || !j.v || String(j.v) === LYRA_VERSION) return;
+        if (sessionStorage.getItem("lyra.reloadedFor") === String(j.v)) return;
+        sessionStorage.setItem("lyra.reloadedFor", String(j.v));
+        location.reload();
+      })
+      .catch(() => {});
+
   const realFetch = window.fetch.bind(window);
   const rawBase = window.__API_BASE__;
   const BASE = !rawBase || String(rawBase).startsWith("__PORT_") ? "" : String(rawBase);
@@ -102,31 +115,180 @@
     };
   }
 
+  // ------------------------------------------------------------- accounts
+  // Lyra accounts live in this browser. Passwords are never stored: only a
+  // salted PBKDF2-SHA256 hash. Each account gets its own chats and settings.
+  const ACCTS_KEY = "lyra.accounts";
+  const SESSION_KEY = "lyra.session";
+  const enc8 = new TextEncoder();
+  const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const unhex = (h) => new Uint8Array((h.match(/../g) || []).map((x) => parseInt(x, 16)));
+  async function pbkdf2(secret, saltHex, iter = 150000) {
+    const key = await crypto.subtle.importKey("raw", enc8.encode(secret), "PBKDF2", false, ["deriveBits"]);
+    return hex(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: unhex(saltHex), iterations: iter }, key, 256));
+  }
+  const newSalt = () => hex(crypto.getRandomValues(new Uint8Array(16)));
+  const sameHash = (a, b) => {
+    if (!a || !b || a.length !== b.length) return false;
+    let d = 0;
+    for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
+    return d === 0;
+  };
+  const accounts = () => LS.get(ACCTS_KEY, []) || [];
+  const saveAccounts = (list) => LS.set(ACCTS_KEY, list);
+  const normEmail = (e) => String(e || "").trim().toLowerCase();
+  const acctByEmail = (e) => accounts().find((a) => a.email === normEmail(e));
+  const validEmail = (e) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(e);
+  const firstName = (n) => String(n || "").trim().split(/\s+/)[0] || "";
+  function sessionId() {
+    const s1 = LS.get(SESSION_KEY, null);
+    let s2 = null;
+    try {
+      s2 = JSON.parse(sessionStorage.getItem(SESSION_KEY) || "null");
+    } catch {}
+    const sess = s2 || s1;
+    if (!sess || !sess.uid) return null;
+    return accounts().some((a) => a.id === sess.uid) ? sess.uid : null;
+  }
+  function setSession(uid, remember = true) {
+    LS.set(SESSION_KEY, null);
+    try {
+      sessionStorage.removeItem(SESSION_KEY);
+    } catch {}
+    if (!uid) return;
+    if (remember) LS.set(SESSION_KEY, { uid, at: Date.now() });
+    else
+      try {
+        sessionStorage.setItem(SESSION_KEY, JSON.stringify({ uid, at: Date.now() }));
+      } catch {}
+    LS.set("lyra.lastAccount", uid);
+  }
+  const currentAccount = () => {
+    const id = sessionId();
+    return id ? accounts().find((a) => a.id === id) : null;
+  };
+  const publicUser = (a) => ({ id: a.id, name: a.name, email: a.email, avatar_url: null, created_at: a.created_at });
+  const stateKey = () => (sessionId() ? "state:" + sessionId() : "state");
+
   let S = freshState();
   let loaded = null;
   function ensureLoaded() {
     if (loaded) return loaded;
     loaded = (async () => {
       let data = null;
+      const key = stateKey();
       try {
-        data = await idbGet("state");
+        data = await idbGet(key);
       } catch {
-        data = LS.get("lyra.local.state", null);
+        data = LS.get("lyra.local." + key, null);
       }
-      if (data && typeof data === "object") S = { ...freshState(), ...data };
+      S = data && typeof data === "object" ? { ...freshState(), ...data } : freshState();
       if (S.user?.email === "Local mode · saved in this browser") S.user = { ...S.user, email: "Free · saved in this browser" };
+      const a = currentAccount();
+      if (a) S.user = publicUser(a);
     })();
     return loaded;
+  }
+  // Switch the in-memory state to another account (or to guest when uid is null).
+  async function switchAccount(uid, remember) {
+    clearTimeout(saveTimer);
+    if (loaded) {
+      await loaded;
+      await save(true);
+    }
+    setSession(uid, remember);
+    loaded = null;
+    await ensureLoaded();
+    dispatchEvent(new CustomEvent("lyra:account", { detail: currentAccount() ? publicUser(currentAccount()) : null }));
+  }
+
+  async function register({ name, email, password }) {
+    name = String(name || "").trim().slice(0, 60);
+    email = normEmail(email);
+    if (!name) fail("Please tell Lyra your name.");
+    if (!validEmail(email)) fail("Please enter a valid email address.");
+    if (String(password || "").length < 8) fail("Your password needs at least 8 characters.");
+    if (acctByEmail(email)) fail("There's already a Lyra account with that email. Sign in instead.", 409);
+    const salt = newSalt();
+    const acct = { id: uid("u"), name, email, salt, hash: await pbkdf2(password, salt), created_at: now() };
+    saveAccounts([...accounts(), acct]);
+    // Bring the guest's chats along into the first account created on this device.
+    await ensureLoaded();
+    const guest = !sessionId() && S.conversations.length ? S : null;
+    await switchAccount(acct.id, true);
+    if (guest) {
+      S = { ...guest, user: publicUser(acct) };
+      await save(true);
+      try {
+        await idbSet("state", freshState());
+      } catch {}
+    }
+    setTimeout(() => dispatchEvent(new CustomEvent("lyra:registered", { detail: publicUser(acct) })), 0);
+    return publicUser(acct);
+  }
+  async function login({ email, password, remember = true }) {
+    const a = acctByEmail(email);
+    // Same work either way so timing doesn't reveal which emails exist.
+    const h = await pbkdf2(String(password || ""), a ? a.salt : "00".repeat(16));
+    if (!a || !sameHash(h, a.hash)) fail("That email and password don't match. Try again or reset your password.", 401);
+    await switchAccount(a.id, remember);
+    return publicUser(a);
+  }
+  async function logout() {
+    await switchAccount(null);
+  }
+  function updateAccount(id, patch) {
+    const list = accounts();
+    const i = list.findIndex((a) => a.id === id);
+    if (i < 0) return null;
+    list[i] = { ...list[i], ...patch };
+    saveAccounts(list);
+    return list[i];
+  }
+
+  // Password reset: a 6-digit code, valid for 15 minutes, 5 tries.
+  async function requestReset(email) {
+    const a = acctByEmail(email);
+    if (!a) fail("There's no Lyra account with that email on this device.", 404);
+    const recent = a.reset && Date.now() - a.reset.at < 30000;
+    if (recent) fail("A code was just sent. Wait a few seconds before asking for a new one.", 429);
+    const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1000000).padStart(6, "0");
+    const salt = newSalt();
+    updateAccount(a.id, { reset: { salt, hash: await pbkdf2(code, salt, 20000), at: Date.now(), exp: Date.now() + 15 * 60000, tries: 0 } });
+    return { name: a.name, first_name: firstName(a.name), email: a.email, code };
+  }
+  async function checkReset(email, code) {
+    const a = acctByEmail(email);
+    const r = a && a.reset;
+    if (!r) fail("Ask for a new code first.");
+    if (Date.now() > r.exp) fail("That code has expired. Ask for a new one.");
+    if (r.tries >= 5) fail("Too many wrong tries. Ask for a new code.");
+    const ok = sameHash(await pbkdf2(String(code || "").replace(/\D/g, ""), r.salt, 20000), r.hash);
+    if (!ok) {
+      updateAccount(a.id, { reset: { ...r, tries: r.tries + 1 } });
+      fail(`That code isn't right. ${4 - r.tries > 0 ? `${4 - r.tries} tries left.` : "Ask for a new code."}`);
+    }
+    return a;
+  }
+  async function resetPassword(email, code, password) {
+    const a = await checkReset(email, code);
+    if (String(password || "").length < 8) fail("Your new password needs at least 8 characters.");
+    const salt = newSalt();
+    updateAccount(a.id, { salt, hash: await pbkdf2(password, salt), reset: null });
+    await switchAccount(a.id, true);
+    return publicUser(a);
   }
 
   let saveTimer = null;
   function save(immediate) {
     clearTimeout(saveTimer);
+    const key = stateKey();
+    const snap = S;
     const run = () =>
-      idbSet("state", S).catch(() => {
+      idbSet(key, snap).catch(() => {
         // Fallback (without file contents) if IndexedDB is unavailable.
-        const lite = { ...S, files: {} };
-        LS.set("lyra.local.state", lite);
+        const lite = { ...snap, files: {} };
+        LS.set("lyra.local." + key, lite);
       });
     if (immediate) return run();
     saveTimer = setTimeout(run, 250);
@@ -225,15 +387,60 @@
     return rest;
   }
 
-  // Every model is free: they all run on Lyra's built-in free AI, each tuned for a different job.
+  // Lyra models and GPT-6 Luna are free with no sign-in (Pollinations' anonymous tier).
+  // The other models run on Pollinations too, but need the visitor to sign in with
+  // Pollinations and spend their own Pollen. "free" marks models that Pollinations
+  // doesn't mark as paid-only, so free Quest Pollen can pay for them.
   const PRESETS = [
-    { id: "smart", label: "Lyra Smart", desc: "Free · Balanced for everyday questions" },
-    { id: "fast", label: "Lyra Fast", desc: "Free · Quick, to-the-point answers" },
-    { id: "reason", label: "Lyra Reason", desc: "Free · Thinks step by step on hard problems" },
-    { id: "creative", label: "Lyra Creative", desc: "Free · Writing, stories and brainstorming" },
-    { id: "code", label: "Lyra Code", desc: "Free · Programming, debugging and reviews" },
-    { id: "tutor", label: "Lyra Tutor", desc: "Free · Patient explanations and practice" },
+    { id: "smart", label: "Lyra Smart", desc: "Free · Balanced for everyday questions", group: "Lyra · free, no sign-in" },
+    { id: "fast", label: "Lyra Fast", desc: "Free · Quick, to-the-point answers", group: "Lyra · free, no sign-in" },
+    { id: "reason", label: "Lyra Reason", desc: "Free · Thinks step by step on hard problems", group: "Lyra · free, no sign-in" },
+    { id: "creative", label: "Lyra Creative", desc: "Free · Writing, stories and brainstorming", group: "Lyra · free, no sign-in" },
+    { id: "code", label: "Lyra Code", desc: "Free · Programming, debugging and reviews", group: "Lyra · free, no sign-in" },
+    { id: "tutor", label: "Lyra Tutor", desc: "Free · Patient explanations and practice", group: "Lyra · free, no sign-in" },
+    { id: "claude-opus-5.5", label: "Claude Opus 5.5", model: "anthropic/claude-opus-5.5", vendor: "Anthropic", tier: "paid", blurb: "Anthropic's most capable model" },
+    { id: "claude-sonnet-5.5", label: "Claude Sonnet 5.5", model: "anthropic/claude-sonnet-5.5", vendor: "Anthropic", tier: "paid", blurb: "Fast, sharp everyday reasoning" },
+    { id: "claude-haiku-4.5", label: "Claude Haiku 4.5", model: "anthropic/claude-haiku-4.5", vendor: "Anthropic", tier: "paid", blurb: "Small, quick and light" },
+    { id: "gpt-6-luna", label: "GPT-6 Luna", model: "openai/gpt-6-luna", vendor: "OpenAI", tier: "open", blurb: "OpenAI's fast everyday model" },
+    { id: "gpt-5.4", label: "GPT-5.4", model: "openai/gpt-5.4", vendor: "OpenAI", tier: "free", blurb: "Strong reasoning for hard tasks" },
+    { id: "gemini-3.1-pro", label: "Gemini 3.1 Pro", model: "google/gemini-3.1-pro-preview", vendor: "Google Gemini", tier: "paid", blurb: "Google's top reasoning model" },
+    { id: "gemini-3-flash", label: "Gemini 3 Flash", model: "google/gemini-3-flash-preview", vendor: "Google Gemini", tier: "paid", blurb: "Fast multimodal answers" },
+    { id: "grok-4.3", label: "Grok 4.3", model: "x-ai/grok-4.3", vendor: "xAI", tier: "free", blurb: "xAI's reasoning model" },
   ];
+  const polliKey = () => {
+    const c = aiConfig();
+    return c.provider === "pollinations" && c.apiKey ? c.apiKey : "";
+  };
+  const needsKey = (p) => p && p.model && p.tier !== "open" && !polliKey();
+  function presetList() {
+    const signed = !!polliKey();
+    return PRESETS.map((p) => {
+      if (!p.model) return { ...p, icon: p.id };
+      const how =
+        p.tier === "open"
+          ? signed
+            ? "Free · runs on your Pollinations account"
+            : "Free · no sign-in needed"
+          : signed
+            ? p.tier === "paid"
+              ? "Uses your Pollen · paid model"
+              : "Uses your Pollen · free Quest Pollen works"
+            : p.tier === "paid"
+              ? "Sign in with Pollinations · paid Pollen"
+              : "Sign in with Pollinations · free credits work";
+      return { id: p.id, label: p.label, desc: `${p.blurb} · ${how}`, group: p.vendor, icon: "gpt", locked: !signed && p.tier !== "open" };
+    });
+  }
+  // The AI endpoint, key and model for one request.
+  function cfgFor(preset) {
+    if (preset && preset.model) {
+      const key = polliKey();
+      if (key) return { provider: "pollinations", endpoint: PROVIDERS.pollinations.endpoint, model: preset.model, apiKey: key };
+      if (preset.tier === "open") return { ...PROVIDERS.free, provider: "free" };
+      throw new Error(`${preset.label} runs on Pollinations and needs you to sign in with your Pollinations account first. Pick a Lyra model to keep chatting for free.`);
+    }
+    return { ...PROVIDERS.free, provider: "free" };
+  }
   const presetOf = (id) => PRESETS.find((p) => p.id === id) || PRESETS[0];
 
   // ----------------------------------------------------------------- router
@@ -248,26 +455,29 @@
       case "bootstrap":
         return json({
           settings: S.settings,
-          presets: PRESETS,
-          auth: { user: S.user, google_enabled: false },
+          presets: presetList(),
+          auth: { user: currentAccount() ? S.user : null, google_enabled: false },
           local: true,
         });
 
       case "auth": {
-        if (a1 === "login" || a1 === "register") {
-          if (b.name) S.user = { ...S.user, name: String(b.name).trim() };
-          if (b.email) S.user = { ...S.user, email: String(b.email).trim() };
-          save();
-          return json({ user: S.user });
+        if (a1 === "register") return json({ user: await register(b) });
+        if (a1 === "login") return json({ user: await login(b) });
+        if (a1 === "logout") {
+          await logout();
+          return json({ ok: true });
         }
-        if (a1 === "logout") return json({ ok: true });
         if (a1 === "me" && method === "PATCH") {
-          if (typeof b.name === "string") S.user = { ...S.user, name: b.name.trim() };
+          const acct = currentAccount();
+          if (typeof b.name === "string" && b.name.trim()) {
+            S.user = { ...S.user, name: b.name.trim().slice(0, 60) };
+            if (acct) updateAccount(acct.id, { name: S.user.name });
+          }
           save();
           return json({ user: S.user });
         }
-        if (a1 === "me") return json({ user: S.user });
-        fail("Google sign-in needs the Lyra server.", 400);
+        if (a1 === "me") return json({ user: currentAccount() ? S.user : null });
+        fail("Google sign-in isn't available yet. Use your email instead.", 400);
       }
 
       case "settings":
@@ -333,11 +543,13 @@
         if (a1 === "restore" && method === "POST") {
           if (!b || !Array.isArray(b.conversations)) fail("That file isn't a Lyra backup.");
           S = { ...freshState(), ...b };
+          if (currentAccount()) S.user = publicUser(currentAccount());
           await save(true);
           return json({ ok: true });
         }
         if (a1 === "reset" && method === "POST") {
           S = freshState();
+          if (currentAccount()) S.user = publicUser(currentAccount());
           await save(true);
           return json({ ok: true });
         }
@@ -690,7 +902,8 @@
       c = JSON.parse(sessionStorage.getItem(AI_KEY) || "null");
     } catch {}
     if (!c) c = LS.get(AI_KEY, null);
-    return c && c.endpoint ? c : { ...PROVIDERS.free, provider: "free", builtin: true };
+    // Only a Pollinations sign-in is kept; anything else is from the old "Connect AI" panel.
+    return c && c.provider === "pollinations" && c.apiKey ? c : { ...PROVIDERS.free, provider: "free", builtin: true };
   }
   const isFree = () => aiConfig().provider === "free";
   function setAIConfig(cfg, remember) {
@@ -739,8 +952,8 @@
       signal?.addEventListener("abort", () => (clearTimeout(t), reject(new DOMException("Aborted", "AbortError"))), { once: true });
     });
 
-  async function llmRequest(messages, { stream = false, signal, maxTokens, onWait } = {}) {
-    const cfg = requireAI();
+  async function llmRequest(messages, { stream = false, signal, maxTokens, onWait, cfg: cfgIn } = {}) {
+    const cfg = cfgIn || { ...PROVIDERS.free, provider: "free" };
     const payload = { model: cfg.model, messages, stream };
     if (maxTokens) payload.max_tokens = maxTokens;
     if (cfg.provider === "free") payload.referrer = "lyra-ai";
@@ -891,7 +1104,7 @@
     });
 
   async function generateImage(prompt, w, h, signal, onWait) {
-    const cfg = requireAI();
+    const cfg = aiConfig();
     if (cfg.provider !== "openai" && !(cfg.provider === "pollinations" && cfg.apiKey)) {
       let last = "Lyra's free image generator is busy. Please try again in a minute.";
       for (let attempt = 0; attempt < 5; attempt++) {
@@ -1176,15 +1389,17 @@
       });
 
       const lastUser = [...msgs].reverse().find((m) => m.role === "user");
-      if (!aiReady()) {
-        try {
-          requireAI();
-        } catch (e) {
-          asst.meta.error = e.message;
-          send({ type: "error", message: e.message });
-        }
+      let cfg = null;
+      try {
+        cfg = cfgFor(preset);
+      } catch (e) {
+        asst.meta.error = e.message;
+        send({ type: "error", message: e.message });
+        dispatchEvent(new CustomEvent("lyra:need-pollinations", { detail: { model: preset.label } }));
+      }
+      if (!cfg) {
         if (conv.title === "New chat" && lastUser?.content) {
-          conv.title = lastUser.content.split(/\s+/).slice(0, 6).join(" ").slice(0, 60);
+          conv.title = quickTitle(lastUser.content) || "New chat";
           send({ type: "title", conversation_id: conv.id, title: conv.title });
         }
         send({ type: "done" });
@@ -1268,9 +1483,9 @@
         let waiting = false;
         const onWait = (sec) => {
           waiting = true;
-          send({ type: "tool_start", name: "queue", label: "Lyra Free is busy, waiting for a free slot", detail: `retrying in about ${sec}s` });
+          send({ type: "tool_start", name: "queue", label: cfg.apiKey ? "The model is busy, retrying" : "Lyra Free is busy, waiting for a free slot", detail: `retrying in about ${sec}s` });
         };
-        for await (const chunk of llmStream(messages, { signal: upstream.signal, onWait })) {
+        for await (const chunk of llmStream(messages, { signal: upstream.signal, onWait, cfg })) {
           if (waiting) {
             waiting = false;
             send({ type: "tool_end", name: "queue", label: "Got a free slot" });
@@ -1308,7 +1523,7 @@
         if (asst?.content) asst.content = asst.content.replace(/\n+\s*-{3,}\s*\n+[^\n]*(Pollinations|🌸)[\s\S]*$/i, "").trimEnd();
         if (c.title === "New chat" && mdx !== "continue" && firstPrompt) {
           let title = "";
-          if (isFree()) title = quickTitle(firstPrompt);
+          if (!cfg?.apiKey) title = quickTitle(firstPrompt);
           else try {
             title = await Promise.race([
               llmText(
@@ -1319,7 +1534,7 @@
                   },
                   { role: "user", content: firstPrompt.slice(0, 800) },
                 ],
-                { maxTokens: 400 },
+                { maxTokens: 400, cfg },
               ),
               new Promise((r) => setTimeout(() => r(""), 9000)),
             ]);
@@ -1457,6 +1672,48 @@
     aiReady,
     setAIConfig,
     connectPollinations,
+    disconnectPollinations() {
+      setAIConfig(null);
+    },
+    get pollinationsConnected() {
+      return !!polliKey();
+    },
+    get pollinationsAccount() {
+      return aiConfig().account || "";
+    },
+    accounts: {
+      current: () => (currentAccount() ? publicUser(currentAccount()) : null),
+      last: () => {
+        const a = accounts().find((x) => x.id === LS.get("lyra.lastAccount", null));
+        return a ? { name: a.name, first_name: firstName(a.name), email: a.email } : null;
+      },
+      exists: (email) => !!acctByEmail(email),
+      requestReset,
+      checkReset: async (e, c) => (await checkReset(e, c), true),
+      resetPassword,
+      async changePassword(oldPw, newPw) {
+        const a = currentAccount();
+        if (!a) fail("Sign in first.");
+        if (!sameHash(await pbkdf2(String(oldPw || ""), a.salt), a.hash)) fail("Your current password isn't right.");
+        if (String(newPw || "").length < 8) fail("Your new password needs at least 8 characters.");
+        const salt = newSalt();
+        updateAccount(a.id, { salt, hash: await pbkdf2(newPw, salt) });
+        return true;
+      },
+      async deleteAccount(pw) {
+        const a = currentAccount();
+        if (!a) fail("Sign in first.");
+        if (!sameHash(await pbkdf2(String(pw || ""), a.salt), a.hash)) fail("That password isn't right.");
+        const key = "state:" + a.id;
+        saveAccounts(accounts().filter((x) => x.id !== a.id));
+        try {
+          await idbSet(key, null);
+        } catch {}
+        loaded = null;
+        setSession(null);
+        return true;
+      },
+    },
     listModels,
     testAI,
     get oauthNotice() {
@@ -1476,10 +1733,12 @@
     async restore(data) {
       if (!data || !Array.isArray(data.conversations)) throw new Error("That file isn't a Lyra backup.");
       S = { ...freshState(), ...data };
+      if (currentAccount()) S.user = publicUser(currentAccount());
       await save(true);
     },
     async reset() {
       S = freshState();
+      if (currentAccount()) S.user = publicUser(currentAccount());
       await save(true);
     },
   };
