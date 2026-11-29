@@ -1021,16 +1021,24 @@
     // it always goes first. Its fallbackModels are hedged behind it.
     const b = builtinAI();
     if (b) {
-      const alts = (b.fallbackModels || []).filter((m) => m && m !== b.model).map((m) => ({ ...b, model: m, hedge: null, fallback: null }));
+      // Coding turns go to the strongest model on the key first; chit-chat keeps
+      // the fastest one.
+      const models = [b.model, ...(b.fallbackModels || [])].filter((m, i, a) => m && a.indexOf(m) === i);
+      if (codey) {
+        const best = models.findIndex((m) => /gpt-oss-120b|coder|codestral|120b/i.test(m));
+        if (best > 0) models.unshift(models.splice(best, 1)[0]);
+      }
+      const first = { ...b, model: models[0], code: codey };
+      const alts = models.slice(1).map((m) => ({ ...b, model: m, code: codey, hedge: null, fallback: null }));
       const side = [
-        { ...PROVIDERS.llm7, provider: "llm7", model: codey ? "codestral-latest" : "gpt-oss:20b", hedge: null, fallback: null },
-        { ...PROVIDERS.free, provider: "free", hedge: null, fallback: null },
+        { ...PROVIDERS.llm7, provider: "llm7", model: codey ? "codestral-latest" : "gpt-oss:20b", code: codey, hedge: null, fallback: null },
+        { ...PROVIDERS.free, provider: "free", code: codey, hedge: null, fallback: null },
       ];
       // The shared key has a small per-minute allowance, so it quiets down after
       // busy stretches. Wait it out on the free engines instead of showing an error.
       const cooling = Date.now() < (LS.get("lyra.groqCool", 0) || 0);
-      if (cooling) return { ...side[0], hedge: [side[1], b, ...alts], hedgeDelay: 2500 };
-      return { ...b, hedge: [...alts, ...side], hedgeDelay: 3000 };
+      if (cooling) return { ...side[0], hedge: [side[1], first, ...alts], hedgeDelay: 2500 };
+      return { ...first, hedge: [...alts, ...side], hedgeDelay: 3000 };
     }
     const engine = (m) => ({ ...PROVIDERS.llm7, provider: "llm7", model: m });
     const free = { ...PROVIDERS.free, provider: "free" };
@@ -1096,6 +1104,11 @@
     // Pollinations' free tier streams very slowly when busy, but answers a normal request in seconds.
     const payload = { model: cfg.model, messages, stream: cfg.provider === "free" ? false : stream };
     if (maxTokens) payload.max_tokens = maxTokens;
+    // Code wants boring determinism; chat wants personality.
+    if (cfg.code) {
+      payload.temperature = 0.25;
+      payload.top_p = 0.95;
+    }
     if (cfg.provider === "free") payload.referrer = "lyra-ai";
     // groq's gpt-oss models spend their budget on hidden reasoning by default, which
     // both slows the first word down and can leave the visible reply empty.
@@ -1614,7 +1627,11 @@
       }
       const prompt = (md === "continue" ? "" : lastUser?.content || "").trim();
       if (!preset.model && (cfg.provider === "free" || cfg.builtin)) {
-        const codey = preset.id === "code" || /```|\b(code|function|bug|error|debug|python|javascript|typescript|java|c\+\+|html|css|sql|react|regex|api|script|código|programa)\b/i.test(lastUser?.content || "");
+        const codey =
+          preset.id === "code" ||
+          /```|\b(code|function|bug|error|debug|python|javascript|typescript|java|c\+\+|html|css|sql|react|regex|api|script|código|programa|compile|syntax|stack trace|traceback|exception|refactor|unit test|npm|pip|docker|git)\b/i.test(
+            lastUser?.content || "",
+          );
         cfg = fastCfg(codey);
       }
       const tool = md === "continue" ? null : userMsg?.meta?.force_tool || lastUser?.meta?.force_tool || null;
@@ -1697,7 +1714,7 @@
         { role: "system", content: systemPrompt({ conv, preset, tool, clock: b.clock, sources }) },
         // A shared key has a per-minute token allowance, so long chats send only
         // the recent part; a personal key can afford the whole thread.
-        ...historyFor(md === "continue" ? msgs : msgs.filter((m) => m !== asst), cfg && cfg.builtin ? 20000 : 90000),
+        ...historyFor(md === "continue" ? msgs : msgs.filter((m) => m !== asst), cfg && cfg.builtin ? (cfg.code ? 32000 : 20000) : 90000),
       ];
       if (md === "continue") messages.push({ role: "user", content: "Continue exactly where you stopped. Do not repeat anything." });
 
