@@ -72,8 +72,79 @@ function handle(p) {
       return changePassword(p);
     case 'delete':
       return deleteAccount(p);
+    case 'mail.inbox':
+      return mailInbox(p);
+    case 'mail.read':
+      return mailRead(p);
+    case 'mail.send':
+      return mailSend(p);
   }
   throw new Error('Unknown action.');
+}
+
+// --------------------------------------------------------------- mailbox (Gmail)
+// Lyra can only read and send mail when it presents the shared MAIL_KEY that you
+// put in Project Settings → Script Properties. Without that property the mail
+// actions stay switched off, so nobody who finds the URL can touch your inbox.
+
+function mailKey() {
+  var key = PropertiesService.getScriptProperties().getProperty('MAIL_KEY');
+  if (!key) throw new Error('Mail is off. Add MAIL_KEY in Project Settings → Script Properties, then try again.');
+  return key;
+}
+
+function checkMailKey(p) {
+  var key = mailKey();
+  if (String(p.key || '') !== String(key)) throw new Error('That shared key is not right.');
+}
+
+function mailInbox(p) {
+  checkMailKey(p);
+  var q = String(p.query || 'in:inbox').slice(0, 200);
+  var limit = Math.min(20, Math.max(1, Number(p.limit) || 10));
+  var threads = GmailApp.search(q, 0, limit);
+  var out = [];
+  for (var i = 0; i < threads.length; i++) {
+    var t = threads[i];
+    var msgs = t.getMessages();
+    var last = msgs[msgs.length - 1];
+    out.push({
+      id: t.getId(),
+      from: last.getFrom(),
+      subject: t.getFirstMessageSubject(),
+      date: Utilities.formatDate(last.getDate(), Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm'),
+      snippet: String(last.getPlainBody() || '').replace(/\s+/g, ' ').slice(0, 160),
+      unread: t.isUnread(),
+    });
+  }
+  return { ok: true, messages: out };
+}
+
+function mailRead(p) {
+  checkMailKey(p);
+  var thread = GmailApp.getThreadById(String(p.id || ''));
+  if (!thread) throw new Error('That message is no longer in your mailbox.');
+  var msgs = thread.getMessages();
+  var last = msgs[msgs.length - 1];
+  return {
+    ok: true,
+    from: last.getFrom(),
+    subject: thread.getFirstMessageSubject(),
+    date: Utilities.formatDate(last.getDate(), Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm'),
+    body: String(last.getPlainBody() || '').slice(0, 12000),
+    messages: msgs.length,
+  };
+}
+
+function mailSend(p) {
+  checkMailKey(p);
+  var to = String(p.to || '').trim();
+  if (!isEmail(to)) throw new Error('That email address does not look right.');
+  var subject = String(p.subject || '').slice(0, 200);
+  if (!subject) throw new Error('An email needs a subject.');
+  var body = String(p.body || '').slice(0, 40000);
+  GmailApp.sendEmail(to, subject, body, { name: SENDER_NAME });
+  return { ok: true, sent: true, to: to };
 }
 
 // ------------------------------------------------------------------- accounts

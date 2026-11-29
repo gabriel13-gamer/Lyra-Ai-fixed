@@ -20,7 +20,7 @@
   if (window.__LYRA_LOCAL__) return;
 
   // Make sure visitors always run the newest Lyra: if the published version changed, reload once.
-  const LYRA_VERSION = "13";
+  const LYRA_VERSION = "25";
   if (/^https?:$/.test(location.protocol))
     fetch("./version.json?t=" + Date.now(), { cache: "no-store" })
       .then((r) => (r.ok ? r.json() : null))
@@ -1347,21 +1347,135 @@
       r.readAsDataURL(blob);
     });
 
+  // A photo reads better with a little description, but a flat logo does not, so only
+  // add craft words when the prompt is not asking for a graphic design style.
+  const STYLE_WORDS = /\b(logo|icon|vector|flat|minimal|line[- ]art|cartoon|anime|comic|sketch|pixel|emoji|sticker|diagram|chart|ui|mockup|wireframe|3d render|isometric)\b/i;
+  const CRAFT = "sharply focused, highly detailed, natural depth of field, balanced professional lighting, crisp textures, no text";
+  function craftPrompt(p) {
+    if (STYLE_WORDS.test(p)) return p + ", clean crisp edges, no text, no watermark";
+    return p + ", " + CRAFT;
+  }
+
+  // The free anonymous studio stamps a small badge in the bottom-right corner and
+  // caps resolution, so the picture is cropped just above that badge and then
+  // resampled with high-quality smoothing. Keyed providers skip this entirely.
+  // A small unsharp pass: the free studio renders at 768px, so a plain upscale looks
+  // soft. This brings back some edge definition without touching colours.
+  function sharpenCanvas(c, amount = 0.55) {
+    const g = c.getContext("2d");
+    const { width: w, height: h } = c;
+    if (w * h > 4.2e6) return;
+    const src = g.getImageData(0, 0, w, h);
+    const out = g.createImageData(w, h);
+    const a = src.data, b = out.data;
+    const k = amount;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4;
+        for (let cch = 0; cch < 3; cch++) {
+          const self = a[i + cch];
+          if (x === 0 || y === 0 || x === w - 1 || y === h - 1) { b[i + cch] = self; continue; }
+          const up = a[i - w * 4 + cch], dn = a[i + w * 4 + cch];
+          const lf = a[i - 4 + cch], rt = a[i + 4 + cch];
+          const v = self + k * (4 * self - up - dn - lf - rt) * 0.25;
+          b[i + cch] = v < 0 ? 0 : v > 255 ? 255 : v;
+        }
+        b[i + 3] = a[i + 3];
+      }
+    }
+    g.putImageData(out, 0, 0);
+  }
+
+  function finishImage(blob, { crop = 0, maxEdge = 1400, sharpen = false, ratio = 0 } = {}) {
+    return new Promise((resolve) => {
+      const url = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const cut = Math.round(img.height * crop);
+          let sw = img.width, sh = Math.max(1, img.height - cut), sx = 0, sy = 0;
+          // Keep the aspect ratio the user asked for: trim the longer side, centred.
+          if (ratio > 0) {
+            if (sw / sh > ratio) { const nw = Math.round(sh * ratio); sx = Math.round((sw - nw) / 2); sw = nw; }
+            else { const nh = Math.round(sw / ratio); sy = Math.round((sh - nh) / 2); sh = nh; }
+          }
+          const scale = Math.max(0.2, Math.min(2, maxEdge / Math.max(sw, sh)));
+          const c = document.createElement("canvas");
+          c.width = Math.round(sw * scale);
+          c.height = Math.round(sh * scale);
+          const g = c.getContext("2d");
+          g.imageSmoothingEnabled = true;
+          g.imageSmoothingQuality = "high";
+          try { g.filter = "contrast(1.02) saturate(1.04)"; } catch {}
+          g.drawImage(img, sx, sy, sw, sh, 0, 0, c.width, c.height);
+          if (sharpen) { try { sharpenCanvas(c); } catch {} }
+          URL.revokeObjectURL(url);
+          resolve(c.toDataURL("image/jpeg", 0.93));
+        } catch (e) {
+          URL.revokeObjectURL(url);
+          blobToDataURL(blob).then(resolve, () => resolve(null));
+        }
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        blobToDataURL(blob).then(resolve, () => resolve(null));
+      };
+      img.src = url;
+    });
+  }
+
+  // Google's image model is sharp, watermark-free and free to use with an AI Studio key.
+  async function geminiImage(prompt, w, h, signal, apiKey) {
+    const r = await realFetch(
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+        body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
+        signal,
+      },
+    );
+    if (!r.ok) throw new Error(friendlyError(r.status, await r.text().catch(() => "")));
+    const j = await r.json();
+    const parts = j.candidates?.[0]?.content?.parts || [];
+    for (const part of parts) {
+      const inline = part.inlineData || part.inline_data;
+      if (inline?.data) {
+        const bytes = atob(inline.data);
+        const buf = new Uint8Array(bytes.length);
+        for (let i = 0; i < bytes.length; i++) buf[i] = bytes.charCodeAt(i);
+        return finishImage(new Blob([buf], { type: inline.mimeType || "image/png" }), { maxEdge: 1600 });
+      }
+    }
+    throw new Error("Google did not return an image. Try a different wording.");
+  }
+
   // Images come from three places, fastest first: a Pollinations key (no per-visitor
   // limit), an OpenAI key, then the anonymous free studio. The anonymous tier used to
   // be held back by a hard 46-second wait for every image, which is what made images
   // feel so slow. It only needs a short cool-off now and short retries on a busy 429.
   async function generateImage(prompt, w, h, signal, onWait, cfgIn) {
     const cfg = cfgIn || aiConfig();
+    const clean = String(prompt || "").trim();
+    if (!clean) throw new Error("What should I draw?");
+
+    // Best quality first: Google's image model, then a Pollinations key, then OpenAI.
+    if (cfg.provider === "gemini" && cfg.apiKey) {
+      try {
+        return await geminiImage(clean, w, h, signal, cfg.apiKey);
+      } catch (e) {
+        if (e.name === "AbortError") throw e;
+      }
+    }
 
     if (cfg.provider === "pollinations" && cfg.apiKey) {
       const seed = Math.floor(Math.random() * 1e9);
-      const url = `https://gen.pollinations.ai/image/${encodeURIComponent(prompt)}?model=zimage&width=${w}&height=${h}&seed=${seed}&nologo=true`;
+      const url = `https://gen.pollinations.ai/image/${encodeURIComponent(craftPrompt(clean))}?model=flux&width=${Math.min(1536, w)}&height=${Math.min(1536, h)}&seed=${seed}&nologo=true&enhance=true`;
       const r = await realFetch(url, { headers: { Authorization: `Bearer ${cfg.apiKey}` }, signal });
       if (!r.ok) throw new Error(friendlyError(r.status, await r.text().catch(() => "")));
       const blob = await r.blob();
       if (!blob.type.startsWith("image/")) throw new Error("Image generation failed. Please try again.");
-      return downscaleImage(blob, 1600);
+      return finishImage(blob, { maxEdge: 1600 });
     }
 
     if (cfg.provider === "openai" && cfg.apiKey) {
@@ -1369,7 +1483,7 @@
       const r = await realFetch("https://api.openai.com/v1/images/generations", {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${cfg.apiKey}` },
-        body: JSON.stringify({ model: "gpt-image-1", prompt, size, n: 1 }),
+        body: JSON.stringify({ model: "gpt-image-1", prompt: clean, size, n: 1 }),
         signal,
       });
       if (!r.ok) throw new Error(friendlyError(r.status, await r.text().catch(() => "")));
@@ -1380,11 +1494,14 @@
       throw new Error("Image generation failed. Please try again.");
     }
 
-    // Anonymous free studio: one image at a time per visitor, so keep a short gap
-    // and lean on retry-after when it says it is busy.
-    const gap = 2500 - (Date.now() - (LS.get("lyra.lastImage", 0) || 0));
+    // Anonymous free studio: one image every 45s per visitor, so keep a gap and
+    // lean on retry-after when it says it is busy. The model is small, so the
+    // prompt carries the quality and the badge is cropped away afterwards.
+    const gap = 3000 - (Date.now() - (LS.get("lyra.lastImage", 0) || 0));
     if (gap > 0) await sleep(gap, signal);
 
+    const badged = Math.min(1440, Math.round(h * 1.09));
+    const draw = craftPrompt(clean);
     let last = "Lyra's image studio is busy. Please try again in a few seconds.";
     let wait = 0;
     for (let attempt = 0; attempt < 5; attempt++) {
@@ -1393,8 +1510,7 @@
         await sleep(wait * 1000, signal);
       }
       const seed = Math.floor(Math.random() * 1e9);
-      // turbo is the quickest free model; flux looks nicer but takes several times longer.
-      const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=${w}&height=${h}&seed=${seed}&model=turbo&nologo=true&referrer=lyra-ai`;
+      const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(draw)}?width=${Math.min(1440, w)}&height=${badged}&seed=${seed}&model=flux&nologo=true&enhance=true&referrer=lyra-ai`;
       let r;
       try {
         r = await realFetch(url, { signal });
@@ -1407,7 +1523,7 @@
         const blob = await r.blob();
         if (blob.type.startsWith("image/")) {
           LS.set("lyra.lastImage", Date.now());
-          return downscaleImage(blob, 1600);
+          return finishImage(blob, { crop: 0.078, maxEdge: 1400, sharpen: true, ratio: w / h });
         }
         wait = 1.5;
         continue;
@@ -1447,7 +1563,7 @@
   }
 
   // ---------------------------------------------------------- system prompt
-  function systemPrompt({ conv, preset, tool, clock, sources }) {
+  function systemPrompt({ conv, preset, tool, clock, sources, prompt }) {
     const st = S.settings || {};
     const p = conv.project_id ? projById(conv.project_id) : null;
     const parts = [
@@ -1503,6 +1619,16 @@
         "Search results (cite them inline like [1], [2] when you use them):\n" +
           sources.map((s, i) => `[${i + 1}] ${s.title} — ${s.url}\n${s.snippet}`).join("\n\n"),
       );
+    // Teammate personas and connected accounts are optional add-ons installed by
+    // their own scripts; they simply add a paragraph when they are present.
+    try {
+      const team = window.__LYRA_TEAM__?.promptBlockFor?.(prompt || "");
+      if (team) parts.push(team);
+    } catch {}
+    try {
+      const conn = window.__LYRA_CONN__?.promptBlock?.();
+      if (conn) parts.push(conn);
+    } catch {}
     return parts.join("\n\n");
   }
 
@@ -1759,7 +1885,7 @@
       }
 
       let messages = [
-        { role: "system", content: systemPrompt({ conv, preset, tool, clock: b.clock, sources }) },
+        { role: "system", content: systemPrompt({ conv, preset, tool, clock: b.clock, sources, prompt }) },
         // A shared key has a per-minute token allowance, so long chats send only
         // the recent part; a personal key can afford the whole thread.
         ...historyFor(md === "continue" ? msgs : msgs.filter((m) => m !== asst), cfg && cfg.builtin ? (cfg.code ? 22000 : 14000) : 90000),
@@ -1815,6 +1941,50 @@
           return void (await runImage(p));
         }
         if (holding && asst.content) send({ type: "text", text: asst.content });
+
+        // Connected accounts: the model can ask for one GitHub or Gmail action, we
+        // run it here, then it writes the real answer with the result in hand.
+        try {
+          const conns = window.__LYRA_CONN__;
+          const calls = conns?.extract ? conns.extract(asst.content) : [];
+          if (calls.length) {
+            const call = calls[0];
+            const cleaned = asst.content.replace(/```lyra-tool[\s\S]*?```/gi, "").trim();
+            asst.content = cleaned;
+            send({ type: "replace", text: cleaned });
+            const lbl = conns.label(call.tool);
+            send({ type: "tool_start", name: call.tool, label: lbl, detail: JSON.stringify(call.args || {}).slice(0, 140) });
+            const res = await conns.runTool(call.tool, call.args);
+            send({
+              type: "tool_end",
+              name: call.tool,
+              label: lbl,
+              detail: res.ok ? "done" : res.text.slice(0, 140),
+              error: res.ok ? undefined : res.text,
+            });
+            asst.meta.tools = [...(asst.meta.tools || []), { name: call.tool, label: lbl, detail: res.ok ? "done" : res.text.slice(0, 90) }];
+            let follow = [
+              ...messages,
+              { role: "assistant", content: cleaned || "(using a connected account)" },
+              {
+                role: "user",
+                content: `Result of ${call.tool}:\n${res.text}\n\nAnswer the user's last message using this result. Do not call another tool.`,
+              },
+            ];
+            if (cfg && cfg.builtin) follow = fitToBudget(follow, cfg.code ? 4200 : 3600);
+            let extra = "";
+            for await (const chunk of llmStream(follow, { signal: upstream.signal, cfg })) {
+              if (chunk.text) {
+                extra += chunk.text;
+                asst.content = cleaned ? cleaned + "\n\n" + extra : extra;
+                send({ type: "text", text: chunk.text });
+              }
+            }
+          }
+        } catch (e) {
+          if (e.name === "AbortError") return;
+        }
+
         if (!asst.content.trim() && !asst.meta.thinking) {
           asst.meta.error = "Lyra got an empty answer. Please try again.";
           send({ type: "error", message: asst.meta.error });
