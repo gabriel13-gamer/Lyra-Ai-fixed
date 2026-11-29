@@ -63,6 +63,8 @@
     const el = composer();
     const v = valueOf(el).trim();
     const b = sendBtn();
+    // A visible Stop button means a reply is running: the send did land.
+    if (document.querySelector('[data-testid="button-stop"]')) return true;
     return !v || (b && b.disabled);
   };
 
@@ -82,8 +84,9 @@
     const snapshot = String(text || "").trim();
     if (!snapshot) return;
     attempt = { text: snapshot, tries: 0 };
-    // Give the app a beat to move the text out of the box, then check.
-    setTimeout(() => check(), 850);
+    // Give the app a beat to move the text out of the box, then check. Slow
+    // phones take longer to re-render, so this errs on the side of patience.
+    setTimeout(() => check(), 1500);
   }
 
   function check() {
@@ -99,7 +102,7 @@
     }
     attempt.tries += 1;
     press();
-    setTimeout(() => check(), 1100);
+    setTimeout(() => check(), 1600);
   }
 
   // Capture phase, so it runs even when the app stops propagation.
